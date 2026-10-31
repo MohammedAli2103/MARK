@@ -79,6 +79,14 @@
     form: $('#form'),
     msg: $('#msg'),
     mic: $('#mic'),
+
+    // Multimodal Upload Elements
+    dropOverlay: $('#dropOverlay'),
+    uploadProgressBar: $('#uploadProgressBar'),
+    uploadProgressFill: $('#uploadProgressFill'),
+    attachedFiles: $('#attachedFiles'),
+    fileInput: $('#fileInput'),
+    attachBtn: $('#attachBtn'),
   };
 
   const mk = (n, a = {}, p) => {
@@ -116,12 +124,57 @@
       }
     },
 
-    async ask(message, history = [], onChunk = null, signal) {
+    async uploadFile(file, onProgress) {
+      const formData = new FormData();
+      formData.append('file', file, file.name);
+
+      return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/api/upload');
+
+        if (xhr.upload && typeof onProgress === 'function') {
+          xhr.upload.onprogress = (evt) => {
+            if (evt.lengthComputable) {
+              const pct = Math.round((evt.loaded / evt.total) * 100);
+              onProgress(pct);
+            }
+          };
+        }
+
+        xhr.onload = () => {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            try {
+              const data = JSON.parse(xhr.responseText);
+              resolve(data);
+            } catch (err) {
+              reject(new Error('Invalid JSON response from upload endpoint'));
+            }
+          } else {
+            let msg = `Upload failed with status ${xhr.status}`;
+            try {
+              const err = JSON.parse(xhr.responseText);
+              if (err.error) msg = err.error;
+            } catch {}
+            reject(new Error(msg));
+          }
+        };
+
+        xhr.onerror = () => reject(new Error('Network error during file upload'));
+        xhr.onabort = () => reject(new Error('Upload aborted'));
+        xhr.send(formData);
+      });
+    },
+
+    async ask(message, history = [], onChunk = null, signal, fileIds = []) {
       const isStreaming = typeof onChunk === 'function';
+      const postPayload = { message, history, stream: isStreaming };
+      if (Array.isArray(fileIds) && fileIds.length > 0) {
+        postPayload.file_ids = fileIds;
+      }
       const res = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message, history, stream: isStreaming }),
+        body: JSON.stringify(postPayload),
         signal,
       });
 
@@ -135,6 +188,7 @@
         const decoder = new TextDecoder('utf-8');
         let fullReply = '';
         let artifactData = null;
+        let docsData = null;
         let buf = '';
 
         while (true) {
@@ -154,30 +208,51 @@
               } else if (parsed.type === 'artifact') {
                 fullReply = parsed.reply || fullReply;
                 artifactData = parsed.artifact;
+                if (parsed.documents) docsData = parsed.documents;
                 onChunk('', fullReply, { type: 'artifact', artifact: parsed.artifact });
               } else if (parsed.type === 'error') {
                 fullReply = parsed.reply || parsed.error || fullReply;
                 onChunk('', fullReply, { type: 'error', error: parsed.error });
+              } else if (parsed.type === 'sentence' && parsed.sentence) {
+                onChunk('', fullReply, { type: 'sentence', sentence: parsed.sentence, emotion_style: parsed.emotion_style });
               } else if (parsed.token) {
                 fullReply += parsed.token;
                 onChunk(parsed.token, fullReply);
               } else if (parsed.done && parsed.reply) {
                 fullReply = parsed.reply;
                 if (parsed.artifact) artifactData = parsed.artifact;
+                if (parsed.documents) docsData = parsed.documents;
               }
             } catch {}
           }
         }
-        return { reply: fullReply, artifact: artifactData };
+        return { reply: fullReply, artifact: artifactData, documents: docsData };
       } else {
         const data = await res.json();
-        return { reply: data.reply || '', artifact: data.artifact || null };
+        return { reply: data.reply || '', artifact: data.artifact || null, documents: data.documents || [] };
       }
     },
 
     async getVoiceStatus(signal) {
       const res = await fetch('/api/voice/status', { signal, cache: 'no-store' });
       if (!res.ok) throw new Error(`Voice status returned HTTP ${res.status}`);
+      return await res.json();
+    },
+
+    async getStatus(signal) {
+      const res = await fetch('/api/status', { signal, cache: 'no-store' });
+      if (!res.ok) throw new Error(`Status check returned HTTP ${res.status}`);
+      return await res.json();
+    },
+
+    async cancelGeneration(signal) {
+      const res = await fetch('/api/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+        signal,
+      });
+      if (!res.ok) throw new Error('Cancellation request failed');
       return await res.json();
     },
 
@@ -210,6 +285,13 @@
       } catch {}
     },
 
+    async interrupt(signal) {
+      try {
+        const res = await fetch('/api/interrupt', { method: 'POST', signal });
+        return await res.json();
+      } catch {}
+    },
+
     async clearChat(signal) {
       try {
         await fetch('/api/chat/clear', { method: 'POST', signal });
@@ -230,7 +312,7 @@
      ════════════════════════════════════════════════════════════ */
   const STATES = {
     idle: {
-      label: 'STANDBY',
+      label: 'IDLE',
       sub: 'Waiting for “Hey Mark”',
       stage: null,
       live: 'Mark is on standby',
@@ -241,15 +323,9 @@
       stage: 'stt',
       live: 'Mark is listening',
     },
-    transcribing: {
+    processing: {
       label: 'PROCESSING',
-      sub: 'Decoding acoustic speech stream',
-      stage: 'stt',
-      live: 'Mark is transcribing speech',
-    },
-    thinking: {
-      label: 'PROCESSING',
-      sub: 'Local neural inference processing',
+      sub: 'Local neural inference reasoning…',
       stage: 'llm',
       live: 'Mark is processing response',
     },
@@ -258,6 +334,19 @@
       sub: 'Kokoro neural audio playback · Space to interrupt',
       stage: 'tts',
       live: 'Mark is speaking',
+    },
+    // Logical sub-state aliases to preserve compatibility
+    transcribing: {
+      label: 'PROCESSING',
+      sub: 'Decoding acoustic speech stream…',
+      stage: 'stt',
+      live: 'Mark is transcribing speech',
+    },
+    thinking: {
+      label: 'PROCESSING',
+      sub: 'Local neural inference processing…',
+      stage: 'llm',
+      live: 'Mark is processing response',
     },
     permission: {
       label: 'AWAITING PERMISSION',
@@ -286,7 +375,10 @@
     currentState = s;
     const cfg = STATES[s];
 
-    document.body.dataset.state = s;
+    // Canonical 4 visual phases: IDLE, LISTENING, PROCESSING, SPEAKING
+    const visualPhase = (s === 'thinking' || s === 'transcribing') ? 'processing' : s;
+    document.body.dataset.state = visualPhase;
+
     if (els.label) els.label.textContent = cfg.label;
     if (els.sub) els.sub.textContent = customSub || cfg.sub;
     if (els.live) els.live.textContent = cfg.live;
@@ -298,16 +390,16 @@
 
     // Mic button active indicator
     if (els.mic) {
-      els.mic.setAttribute('aria-label', s === 'listening' ? 'Stop listening' : 'Start listening');
+      els.mic.setAttribute('aria-label', visualPhase === 'listening' ? 'Stop listening' : 'Start listening');
     }
 
     // Input state
-    const isOff = s === 'offline';
+    const isOff = visualPhase === 'offline';
     if (els.msg) {
       els.msg.disabled = isOff;
       els.msg.placeholder = isOff
         ? 'Backend disconnected: reconnect to send'
-        : 'Say “Hey Mark”, or type here…';
+        : 'Say “Hey Mark”, ask about an attached file, or type here…';
     }
 
     // Header connection text
@@ -317,15 +409,302 @@
         : `BACKEND CONNECTED // ${Backend.model.toUpperCase()}`;
     }
 
-    // Live operational card toggles
-    if (els.liveCaptureCard) els.liveCaptureCard.hidden = s !== 'listening' && s !== 'transcribing';
-    if (els.liveThinkingCard) els.liveThinkingCard.hidden = s !== 'thinking';
-    if (els.liveSpeakingCard) els.liveSpeakingCard.hidden = s !== 'speaking';
-    if (els.liveOfflineCard) els.liveOfflineCard.hidden = s !== 'offline';
+    // Strict Live operational card visibility for the 4 states
+    const isListening = (visualPhase === 'listening');
+    const isProcessing = (visualPhase === 'processing');
+    const isSpeaking = (visualPhase === 'speaking');
+    const isOffline = (visualPhase === 'offline');
+
+    if (els.liveCaptureCard) els.liveCaptureCard.hidden = !isListening;
+    if (els.liveThinkingCard) els.liveThinkingCard.hidden = !isProcessing;
+    if (els.liveSpeakingCard) els.liveSpeakingCard.hidden = !isSpeaking;
+    if (els.liveOfflineCard) els.liveOfflineCard.hidden = !isOffline;
 
     syncVisualizer();
     draw(performance.now());
   }
+
+  /* ════════════════════════════════════════════════════════════
+     3B. AUDIO PLAYBACK & LIFECYCLE CONTROLLER
+     ════════════════════════════════════════════════════════════ */
+  const AudioController = {
+    currentAudio: null,
+    queue: [],
+    isPlaying: false,
+
+    enqueueSentence(sentenceText, emotionStyle = null) {
+      if (!sentenceText || !sentenceText.trim()) return;
+      this.queue.push({ text: sentenceText.trim(), style: emotionStyle });
+      if (!this.isPlaying) {
+        this.playNext();
+      }
+    },
+
+    async playNext() {
+      if (this.queue.length === 0) {
+        this.isPlaying = false;
+        this.currentAudio = null;
+        // Requirement 1: Audio Lifecycle Hook:
+        // When Mark finishes speaking (using HTML5 Audio onended event),
+        // the UI MUST automatically transition back to the LISTENING state.
+        // Do not leave the UI stuck in "processing".
+        if (handsFreeActive && currentState !== 'offline' && currentState !== 'error') {
+          setState('listening', 'Listening for your command');
+          VoiceManager.startListeningWindow(5000);
+        } else {
+          setState('idle', 'Waiting for “Hey Mark”');
+        }
+        return;
+      }
+
+      const item = this.queue.shift();
+      const sentence = (typeof item === 'object' && item !== null) ? item.text : item;
+      const style = (typeof item === 'object' && item !== null) ? item.style : null;
+      this.isPlaying = true;
+      setState('speaking', 'Voice playback active · Space to interrupt');
+
+      try {
+        let audioUrl = `/api/tts?text=${encodeURIComponent(sentence)}`;
+        if (style) {
+          audioUrl += `&style=${encodeURIComponent(style)}`;
+        }
+        const audio = new Audio(audioUrl);
+        this.currentAudio = audio;
+
+        audio.onended = () => {
+          this.playNext();
+        };
+
+        audio.onerror = (err) => {
+          console.warn('[AudioController] Speech playback notice, advancing queue:', err);
+          this.playNext();
+        };
+
+        await audio.play();
+      } catch (e) {
+        console.warn('[AudioController] Audio play failed:', e);
+        this.playNext();
+      }
+    },
+
+    stop() {
+      this.queue = [];
+      if (this.currentAudio) {
+        try {
+          this.currentAudio.pause();
+          this.currentAudio.currentTime = 0;
+        } catch {}
+        this.currentAudio = null;
+      }
+      this.isPlaying = false;
+    }
+  };
+
+  /* ════════════════════════════════════════════════════════════
+     3C. FULL-DUPLEX VOICE ACTIVITY DETECTION & BARGE-IN MANAGER
+     ════════════════════════════════════════════════════════════ */
+  const VoiceManager = {
+    audioContext: null,
+    analyser: null,
+    micStream: null,
+    mediaRecorder: null,
+    recordedChunks: [],
+    isRecording: false,
+    vadThreshold: 0.035,
+    silenceTimeoutMs: 1500,
+    wakeWindowTimeoutMs: 5000,
+    speechDetected: false,
+    silenceTimer: null,
+    wakeWindowTimer: null,
+    vadCheckInterval: null,
+    bargeInConsecutive: 0,
+
+    async init() {
+      if (this.micStream) return true;
+      try {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          return false;
+        }
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        this.micStream = stream;
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        this.audioContext = new AudioCtx();
+        const source = this.audioContext.createMediaStreamSource(stream);
+        this.analyser = this.audioContext.createAnalyser();
+        this.analyser.fftSize = 512;
+        this.analyser.smoothingTimeConstant = 0.3;
+        source.connect(this.analyser);
+
+        this.startVadMonitor();
+        return true;
+      } catch (err) {
+        console.warn('[VoiceManager] Microphone access unavailable:', err);
+        return false;
+      }
+    },
+
+    startVadMonitor() {
+      if (this.vadCheckInterval) clearInterval(this.vadCheckInterval);
+      const dataArray = new Uint8Array(this.analyser.frequencyBinCount);
+
+      this.vadCheckInterval = setInterval(() => {
+        if (!this.analyser) return;
+        this.analyser.getByteTimeDomainData(dataArray);
+
+        let sum = 0;
+        for (let i = 0; i < dataArray.length; i++) {
+          const norm = (dataArray[i] - 128) / 128;
+          sum += norm * norm;
+        }
+        const rms = Math.sqrt(sum / dataArray.length);
+
+        // Requirement 2: Full-Duplex Interruption (Barge-in)
+        // Keep microphone active continuously during SPEAKING.
+        // If user speaks while audio is playing, immediately pause audio,
+        // clear frontend audio queue, send POST /api/interrupt, and start transcribing.
+        if (currentState === 'speaking') {
+          if (rms > this.vadThreshold) {
+            this.bargeInConsecutive++;
+            if (this.bargeInConsecutive >= 2) {
+              console.log('[VoiceManager] Barge-in speech detected during speaking! Halting playback and interrupting...');
+              this.bargeInConsecutive = 0;
+              this.handleBargeIn();
+            }
+          } else {
+            this.bargeInConsecutive = 0;
+          }
+        }
+
+        // Requirement 1: Local VAD silence detection during LISTENING
+        if (currentState === 'listening' && this.isRecording) {
+          if (rms > this.vadThreshold) {
+            if (!this.speechDetected) {
+              console.log('[VoiceManager] User speech started (RMS:', rms.toFixed(4), ')');
+              this.speechDetected = true;
+              if (this.wakeWindowTimer) {
+                clearTimeout(this.wakeWindowTimer);
+                this.wakeWindowTimer = null;
+              }
+            }
+            if (this.silenceTimer) {
+              clearTimeout(this.silenceTimer);
+              this.silenceTimer = null;
+            }
+          } else if (this.speechDetected) {
+            if (!this.silenceTimer) {
+              this.silenceTimer = setTimeout(() => {
+                console.log('[VoiceManager] Silence detected after speech. Finalizing command utterance.');
+                this.finishRecordingAndSubmit();
+              }, this.silenceTimeoutMs);
+            }
+          }
+        }
+      }, 50);
+    },
+
+    async handleBargeIn() {
+      AudioController.stop();
+      if (activeTextAbort) {
+        activeTextAbort.abort();
+        activeTextAbort = null;
+      }
+      try {
+        await Backend.interrupt();
+      } catch {}
+
+      setState('listening', 'Interrupted · Listening to you');
+      this.startListeningWindow(this.wakeWindowTimeoutMs);
+    },
+
+    startListeningWindow(timeoutMs = 5000) {
+      this.speechDetected = false;
+      if (this.silenceTimer) {
+        clearTimeout(this.silenceTimer);
+        this.silenceTimer = null;
+      }
+      if (this.wakeWindowTimer) {
+        clearTimeout(this.wakeWindowTimer);
+      }
+
+      this.startMediaRecorder();
+
+      // Requirement 1: After wake word detected, increase listening window from 1s to 5s.
+      this.wakeWindowTimer = setTimeout(() => {
+        if (!this.speechDetected && currentState === 'listening') {
+          console.log('[VoiceManager] 5-second listening window timed out without speech.');
+          this.stopMediaRecorder();
+          if (handsFreeActive) {
+            setState('idle', 'Waiting for “Hey Mark”');
+          } else {
+            setState('idle');
+          }
+        }
+      }, timeoutMs);
+    },
+
+    startMediaRecorder() {
+      if (!this.micStream) return;
+      try {
+        if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') {
+          this.mediaRecorder.stop();
+        }
+        this.recordedChunks = [];
+        this.mediaRecorder = new MediaRecorder(this.micStream);
+        this.mediaRecorder.ondataavailable = (e) => {
+          if (e.data.size > 0) this.recordedChunks.push(e.data);
+        };
+        this.mediaRecorder.start(100);
+        this.isRecording = true;
+      } catch (e) {
+        console.warn('[VoiceManager] MediaRecorder start notice:', e);
+      }
+    },
+
+    stopMediaRecorder() {
+      this.isRecording = false;
+      if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') {
+        try { this.mediaRecorder.stop(); } catch {}
+      }
+    },
+
+    async finishRecordingAndSubmit() {
+      this.stopMediaRecorder();
+      if (this.silenceTimer) clearTimeout(this.silenceTimer);
+      if (this.wakeWindowTimer) clearTimeout(this.wakeWindowTimer);
+
+      setState('processing', 'Transcribing speech…');
+      await new Promise(r => setTimeout(r, 120));
+
+      if (this.recordedChunks.length === 0) {
+        setState('listening');
+        return;
+      }
+
+      const mimeType = this.mediaRecorder ? this.mediaRecorder.mimeType : 'audio/webm';
+      const blob = new Blob(this.recordedChunks, { type: mimeType });
+
+      try {
+        const res = await fetch('/api/transcribe', {
+          method: 'POST',
+          headers: { 'Content-Type': mimeType },
+          body: blob
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const transcript = (data.text || '').trim();
+        if (transcript) {
+          handleUserSubmit(transcript, 'VOICE');
+        } else {
+          setState('listening', 'No speech detected · Listening');
+          this.startListeningWindow(5000);
+        }
+      } catch (err) {
+        console.warn('[VoiceManager] Transcription failed:', err);
+        setState('listening', 'Listening for your command');
+        this.startListeningWindow(5000);
+      }
+    }
+  };
 
   /* ════════════════════════════════════════════════════════════
      4. HOLOGRAPHIC SCENE (SVG Construction)
@@ -537,87 +916,191 @@
     }
   }
 
-  function formatContent(text) {
-    const wrap = document.createElement('div');
-    wrap.className = 'turn-content';
-
-    const codeBlockRegex = /```(\w*)\n([\s\S]*?)```/g;
-    let lastIdx = 0;
-    let match;
-
-    if (codeBlockRegex.test(text)) {
-      codeBlockRegex.lastIndex = 0;
-      while ((match = codeBlockRegex.exec(text)) !== null) {
-        const preText = text.substring(lastIdx, match.index);
-        if (preText.trim()) {
-          const p = document.createElement('div');
-          p.style.marginBottom = '8px';
-          p.textContent = preText;
-          wrap.appendChild(p);
-        }
-
-        const lang = match[1] || 'CODE';
-        const codeText = match[2];
-
-        const codeBox = document.createElement('div');
-        codeBox.className = 'code-wrap';
-
-        const head = document.createElement('div');
-        head.className = 'code-header';
-        head.innerHTML = `<span>${lang.toUpperCase()}</span>`;
-
-        const copyBtn = document.createElement('button');
-        copyBtn.className = 'code-copy';
-        copyBtn.type = 'button';
-        copyBtn.textContent = 'COPY';
-        copyBtn.onclick = () => {
-          navigator.clipboard.writeText(codeText).then(() => {
-            copyBtn.textContent = 'COPIED';
-            setTimeout(() => (copyBtn.textContent = 'COPY'), 2000);
-          }).catch(() => {});
-        };
-        head.appendChild(copyBtn);
-
-        const pre = document.createElement('pre');
-        const codeEl = document.createElement('code');
-        codeEl.textContent = codeText;
-        pre.appendChild(codeEl);
-
-        codeBox.append(head, pre);
-        wrap.appendChild(codeBox);
-
-        lastIdx = match.index + match[0].length;
-      }
-
-      const rest = text.substring(lastIdx);
-      if (rest.trim()) {
-        const p = document.createElement('div');
-        p.textContent = rest;
-        wrap.appendChild(p);
-      }
-    } else {
-      // Inline formatting for **bold** and `code`
-      const tokens = text.match(/`[^`]+`|\*\*[^*]+\*\*|\S+|\s+/g) || [];
-      tokens.forEach(tok => {
-        if (tok.startsWith('`') && tok.endsWith('`') && tok.length > 2) {
-          const c = document.createElement('code');
-          c.textContent = tok.slice(1, -1);
-          wrap.appendChild(c);
-        } else if (tok.startsWith('**') && tok.endsWith('**') && tok.length > 4) {
-          const b = document.createElement('strong');
-          b.textContent = tok.slice(2, -2);
-          wrap.appendChild(b);
-        } else {
-          wrap.appendChild(document.createTextNode(tok));
-        }
-      });
-    }
-
-    return wrap;
+  /* ════════════════════════════════════════════════════════════
+     MARKDOWN RENDERING & SANITIZATION ENGINE
+     ════════════════════════════════════════════════════════════ */
+  function escapeHtml(str) {
+    if (!str) return '';
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
-  function appendUserTurn(turnId, text, origin = 'VOICE') {
-    if (!els.youStream || !text.trim()) return;
+  function sanitizeHtml(html) {
+    if (!html) return '';
+    return html
+      .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
+      .replace(/\s+on\w+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+      .replace(/href\s*=\s*("[^"]*"|'[^']*')/gi, (match, url) => {
+        const cleanUrl = url.slice(1, -1).trim();
+        if (/^javascript:/i.test(cleanUrl)) return 'href="#"';
+        return match;
+      });
+  }
+
+  function initMarkedOptions() {
+    if (typeof marked !== 'undefined') {
+      const opts = { gfm: true, breaks: true };
+      if (typeof marked.use === 'function') {
+        marked.use(opts);
+      } else if (typeof marked.setOptions === 'function') {
+        marked.setOptions(opts);
+      }
+    }
+  }
+  initMarkedOptions();
+
+  function renderMarkdown(text) {
+    if (!text) return '';
+    initMarkedOptions();
+
+    // 1. Preserve LaTeX display math ($$ ... $$) and inline math ($ ... $)
+    const mathBlocks = [];
+    const mathInlines = [];
+
+    // Protect display math: $$ ... $$
+    let protectedText = text.replace(/\$\$([\s\S]+?)\$\$/g, (match, expr) => {
+      const idx = mathBlocks.length;
+      mathBlocks.push(expr.trim());
+      return `MARKBLOCKMATH${idx}ENDMATH`;
+    });
+
+    // Protect inline math: $ ... $ (ignoring currency like $10 or $ 10.50)
+    protectedText = protectedText.replace(/(^|[^\\])\$([^\$\n]+?)\$/g, (match, prefix, expr) => {
+      if (/^\s*\d+([.,]\d+)?\s*$/.test(expr)) {
+        return match; // currency
+      }
+      const idx = mathInlines.length;
+      mathInlines.push(expr.trim());
+      return `${prefix}MARKINLINEMATH${idx}ENDMATH`;
+    });
+
+    let renderedHtml = '';
+    if (typeof marked !== 'undefined' && typeof marked.parse === 'function') {
+      try {
+        renderedHtml = marked.parse(protectedText);
+      } catch (err) {
+        console.warn('[Mark] Markdown parsing error, falling back:', err);
+      }
+    }
+
+    if (!renderedHtml) {
+      // High-fidelity fallback for offline or uninitialized library
+      const escaped = escapeHtml(protectedText);
+      renderedHtml = escaped
+        .replace(/```(\w*)\n([\s\S]*?)```/g, '<pre><code class="language-$1">$2</code></pre>')
+        .replace(/`([^`]+)`/g, '<code>$1</code>')
+        .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+        .replace(/\*([^*]+)\*/g, '<em>$1</em>')
+        .replace(/^### (.*$)/gim, '<h3>$1</h3>')
+        .replace(/^## (.*$)/gim, '<h2>$1</h2>')
+        .replace(/^# (.*$)/gim, '<h1>$1</h1>')
+        .replace(/^\s*[-*]\s+(.*$)/gim, '<ul><li>$1</li></ul>')
+        .replace(/\n\n+/g, '</p><p>')
+        .replace(/\n/g, '<br>');
+    }
+
+    // Restore display math blocks
+    renderedHtml = renderedHtml.replace(/MARKBLOCKMATH(\d+)ENDMATH/g, (match, idx) => {
+      const expr = mathBlocks[Number(idx)] || '';
+      return `<div class="math-block"><code>${escapeHtml(expr)}</code></div>`;
+    });
+
+    // Restore inline math spans
+    renderedHtml = renderedHtml.replace(/MARKINLINEMATH(\d+)ENDMATH/g, (match, idx) => {
+      const expr = mathInlines[Number(idx)] || '';
+      return `<span class="math-inline"><code>${escapeHtml(expr)}</code></span>`;
+    });
+
+    return sanitizeHtml(renderedHtml);
+  }
+
+  function formatContent(text) {
+    const frag = document.createDocumentFragment();
+    if (!text || !text.trim()) return frag;
+
+    const temp = document.createElement('div');
+    temp.innerHTML = renderMarkdown(text.trim());
+
+    // Post-process <pre> blocks into interactive .code-wrap cards
+    const pres = temp.querySelectorAll('pre');
+    pres.forEach(pre => {
+      const codeEl = pre.querySelector('code') || pre;
+      const codeText = codeEl.textContent || '';
+      const langMatch = (codeEl.className || '').match(/language-(\w+)/);
+      const lang = langMatch ? langMatch[1].toUpperCase() : 'CODE';
+
+      const codeBox = document.createElement('div');
+      codeBox.className = 'code-wrap';
+
+      const head = document.createElement('div');
+      head.className = 'code-header';
+      head.innerHTML = `<span>${escapeHtml(lang)}</span>`;
+
+      const copyBtn = document.createElement('button');
+      copyBtn.className = 'code-copy';
+      copyBtn.type = 'button';
+      copyBtn.textContent = 'COPY';
+      copyBtn.onclick = () => {
+        navigator.clipboard.writeText(codeText).then(() => {
+          copyBtn.textContent = 'COPIED';
+          setTimeout(() => (copyBtn.textContent = 'COPY'), 2000);
+        }).catch(() => {});
+      };
+      head.appendChild(copyBtn);
+      codeBox.appendChild(head);
+
+      const clonedPre = pre.cloneNode(true);
+      codeBox.appendChild(clonedPre);
+
+      // Check for verification badge blockquote
+      const nextEl = pre.nextElementSibling;
+      if (nextEl && nextEl.tagName === 'BLOCKQUOTE' && nextEl.textContent.includes('Verification')) {
+        const bqText = nextEl.textContent;
+        const verifMatch = bqText.match(/Verification:\s*(\[[^\]]+\][^\n*]+)(?:\s*Note:\s*([^\n*]+))?/);
+        if (verifMatch) {
+          const badgeText = verifMatch[1].trim();
+          const disclaimerText = verifMatch[2] ? verifMatch[2].trim() : '';
+
+          let bClass = 'badge-syntax';
+          if (badgeText.includes('[VERIFIED]') || badgeText.includes('[PASSED]')) {
+            bClass = 'badge-success';
+          } else if (badgeText.includes('[BLOCKED]') || badgeText.includes('[REQUIRES PERMISSION]') || badgeText.includes('[MISSING TOOLCHAIN]')) {
+            bClass = 'badge-blocked';
+          } else if (badgeText.includes('[ERROR]') || badgeText.includes('[TIMEOUT]')) {
+            bClass = 'badge-error';
+          }
+
+          const footer = document.createElement('div');
+          footer.className = 'code-footer';
+          footer.innerHTML = `<span class="code-verification-pill ${bClass}">${escapeHtml(badgeText)}</span>` +
+            (disclaimerText ? `<span class="pill-disclaimer" title="${escapeHtml(disclaimerText)}">Verified</span>` : '');
+          codeBox.appendChild(footer);
+          nextEl.remove();
+        }
+      }
+
+      pre.replaceWith(codeBox);
+    });
+
+    // Ensure external links open securely in a new tab
+    temp.querySelectorAll('a').forEach(a => {
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+    });
+
+    while (temp.firstChild) {
+      frag.appendChild(temp.firstChild);
+    }
+
+    return frag;
+  }
+
+  function appendUserTurn(turnId, text, origin = 'VOICE', attachments = []) {
+    if (!els.youStream || (!text.trim() && (!attachments || !attachments.length))) return;
 
     // Check if this turn was already rendered
     const existing = els.youStream.querySelector(`[data-turn-id="${turnId}"]`);
@@ -639,9 +1122,32 @@
 
     const body = document.createElement('div');
     body.className = 'turn-content you-text';
-    body.textContent = text.trim();
+
+    const cleanText = text.trim();
+    if (cleanText.includes('\n') || /[*#_`~-]/.test(cleanText)) {
+      body.innerHTML = renderMarkdown(cleanText);
+    } else {
+      body.textContent = cleanText;
+    }
 
     card.append(header, body);
+
+    if (Array.isArray(attachments) && attachments.length > 0) {
+      const attachWrap = document.createElement('div');
+      attachWrap.className = 'turn-attachments';
+      attachments.forEach(att => {
+        const badge = document.createElement('span');
+        badge.className = 'turn-attachment-badge';
+        const typeEl = document.createElement('span');
+        typeEl.className = 'badge-type';
+        typeEl.textContent = (att.file_type || 'FILE').toUpperCase();
+        badge.appendChild(typeEl);
+        badge.appendChild(document.createTextNode(' ' + (att.filename || att.clean_filename || 'File')));
+        attachWrap.appendChild(badge);
+      });
+      card.appendChild(attachWrap);
+    }
+
     els.youStream.appendChild(card);
     maybeScrollToBottom(els.youStream);
   }
@@ -777,7 +1283,36 @@
       const progEl = document.createElement('div');
       progEl.className = 'artifact-progress';
       progEl.textContent = artifact.progress_message || 'Generating document...';
-      actions.append(progEl);
+
+      const stopBtn = document.createElement('button');
+      stopBtn.type = 'button';
+      stopBtn.className = 'btn plain btn-sm artifact-btn stop-btn';
+      stopBtn.innerHTML = '&#9632; Stop Generation';
+      stopBtn.setAttribute('aria-label', 'Stop Generation');
+      stopBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        stopBtn.disabled = true;
+        stopBtn.textContent = 'Stopping...';
+        try {
+          if (activeGenerationEventSource) {
+            activeGenerationEventSource.close();
+            activeGenerationEventSource = null;
+          }
+          if (activeTextAbort) {
+            activeTextAbort.abort();
+            activeTextAbort = null;
+          }
+          await Backend.cancelGeneration();
+        } catch (err) {
+          console.warn('[Mark] Cancel generation notice:', err);
+        }
+        progEl.textContent = 'Generation aborted by user.';
+        card.dataset.status = 'failed';
+        stopBtn.remove();
+        setState('idle', 'Generation aborted by user');
+      });
+
+      actions.append(progEl, stopBtn);
     }
 
     card.append(header, meta, actions, errorBanner);
@@ -826,20 +1361,202 @@
   }
 
   /* ════════════════════════════════════════════════════════════
-     7. TYPED VS VOICE WORKFLOW SEPARATION
+     6.5. MULTIMODAL UPLOADS & ATTACHMENT TRAY
+     ════════════════════════════════════════════════════════════ */
+  let attachedFiles = [];
+
+  function formatFileSize(bytes) {
+    if (!bytes || bytes <= 0) return '0 B';
+    const k = 1024;
+    const sizes = ['B', 'KB', 'MB', 'GB'];
+    const i = Math.floor(Math.log(bytes) / Math.log(k));
+    return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
+  }
+
+  function renderAttachedChips() {
+    if (!els.attachedFiles) return;
+    els.attachedFiles.innerHTML = '';
+    if (attachedFiles.length === 0) {
+      els.attachedFiles.style.display = 'none';
+      return;
+    }
+    els.attachedFiles.style.display = 'flex';
+
+    attachedFiles.forEach((file, index) => {
+      const chip = document.createElement('div');
+      chip.className = 'attached-chip';
+      chip.dataset.fileId = file.file_id;
+
+      const typeSpan = document.createElement('span');
+      typeSpan.className = 'chip-type';
+      typeSpan.textContent = (file.file_type || 'FILE').toUpperCase();
+
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'chip-name';
+      nameSpan.textContent = file.filename || file.clean_filename || 'Attachment';
+      nameSpan.title = file.filename;
+
+      const sizeSpan = document.createElement('span');
+      sizeSpan.className = 'chip-size';
+      sizeSpan.textContent = formatFileSize(file.size_bytes);
+
+      const removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.className = 'chip-remove';
+      removeBtn.innerHTML = '&times;';
+      removeBtn.setAttribute('aria-label', `Remove ${file.filename}`);
+      removeBtn.title = 'Remove attached file';
+      removeBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        removeAttachedFile(index);
+      });
+
+      chip.append(typeSpan, nameSpan, sizeSpan, removeBtn);
+      els.attachedFiles.appendChild(chip);
+    });
+  }
+
+  function removeAttachedFile(index) {
+    if (index >= 0 && index < attachedFiles.length) {
+      attachedFiles.splice(index, 1);
+      renderAttachedChips();
+    }
+  }
+
+  function clearAttachedFiles() {
+    attachedFiles = [];
+    renderAttachedChips();
+  }
+
+  function showUploadProgress(pct) {
+    if (!els.uploadProgressBar || !els.uploadProgressFill) return;
+    if (pct > 0 && pct < 100) {
+      els.uploadProgressBar.style.display = 'block';
+      els.uploadProgressFill.style.width = `${pct}%`;
+    } else if (pct >= 100) {
+      els.uploadProgressBar.style.display = 'block';
+      els.uploadProgressFill.style.width = '100%';
+      setTimeout(() => {
+        if (els.uploadProgressBar) els.uploadProgressBar.style.display = 'none';
+        if (els.uploadProgressFill) els.uploadProgressFill.style.width = '0%';
+      }, 400);
+    } else {
+      els.uploadProgressBar.style.display = 'none';
+      els.uploadProgressFill.style.width = '0%';
+    }
+  }
+
+  async function handleFileUpload(files) {
+    if (!files || files.length === 0) return;
+    const fileList = Array.from(files);
+
+    for (const file of fileList) {
+      if (file.size > 50 * 1024 * 1024) {
+        setState('idle', `"${file.name}" exceeds the 50 MB limit.`);
+        continue;
+      }
+      try {
+        showUploadProgress(20);
+        setState('thinking', `Ingesting ${file.name}...`);
+        const record = await Backend.uploadFile(file, (pct) => {
+          showUploadProgress(pct);
+        });
+        showUploadProgress(100);
+        attachedFiles.push(record);
+        renderAttachedChips();
+        setState('idle', `Attached: ${record.filename}`);
+      } catch (err) {
+        showUploadProgress(0);
+        console.error('[Mark] File upload failed:', err);
+        setState('idle', `Upload error: ${err.message}`);
+      }
+    }
+  }
+
+  /* ════════════════════════════════════════════════════════════
+     7. UNIFIED INPUT SUBMISSION ENGINE (VOICE & TEXT)
      ════════════════════════════════════════════════════════════ */
   let activeTextAbort = null;
+  let activeGenerationEventSource = null;
 
-  async function handleTypedSubmit(text) {
-    if (!text.trim() || currentState === 'offline') return;
-    const cleanText = text.trim();
+  function attachGenerationStream(statusData) {
+    if (activeGenerationEventSource) return;
+
+    const turnId = `recovered_${Date.now()}`;
+    const assistantTurnCard = appendAssistantTurn(
+      turnId,
+      statusData.message || 'Connecting to ongoing document generation...',
+      statusData.origin || 'RESTORED'
+    );
+
+    let artCard = createArtifactCard({
+      status: 'generating',
+      progress_message: statusData.message || 'Generating document...',
+      display_name: statusData.display_title || 'Document.pdf',
+      artifact_id: statusData.artifact_id,
+    });
+    assistantTurnCard.appendChild(artCard);
+
+    setState('thinking', statusData.message || 'Generating document...');
+
+    const es = new EventSource('/api/generation/stream');
+    activeGenerationEventSource = es;
+
+    es.onmessage = (event) => {
+      if (!event.data) return;
+      try {
+        const data = JSON.parse(event.data);
+        if (data.type === 'progress') {
+          setState('thinking', data.message);
+          const progEl = artCard.querySelector('.artifact-progress');
+          if (progEl) progEl.textContent = data.message;
+        } else if (data.type === 'artifact') {
+          es.close();
+          activeGenerationEventSource = null;
+          artCard.replaceWith(createArtifactCard(data.artifact));
+          setState('idle', 'Document ready');
+        } else if (data.type === 'cancelled') {
+          es.close();
+          activeGenerationEventSource = null;
+          const progEl = artCard.querySelector('.artifact-progress');
+          if (progEl) progEl.textContent = 'Generation aborted by user.';
+          artCard.dataset.status = 'failed';
+          const stopBtn = artCard.querySelector('.stop-btn');
+          if (stopBtn) stopBtn.remove();
+          setState('idle', 'Generation aborted by user');
+        } else if (data.type === 'error' || data.done) {
+          es.close();
+          activeGenerationEventSource = null;
+          artCard.replaceWith(createArtifactCard({ status: 'failed', error_message: data.error || 'Generation failed.' }));
+          setState('idle', 'Standby');
+        }
+      } catch (e) {
+        console.warn('[Mark] SSE parse notice:', e);
+      }
+    };
+
+    es.onerror = () => {
+      es.close();
+      activeGenerationEventSource = null;
+    };
+  }
+
+  async function handleUserSubmit(text, origin = 'TEXT', attachments = []) {
+    const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
+    if ((!text.trim() && !hasAttachments) || currentState === 'offline') return;
+
+    const cleanText = text.trim() || 'Please analyze and explain the attached document.';
+    const currentAttachments = [...attachments];
+    const fileIds = currentAttachments.map(f => f.file_id);
+
+    clearAttachedFiles();
 
     if (activeTextAbort) activeTextAbort.abort();
     activeTextAbort = new AbortController();
     const sig = activeTextAbort.signal;
 
-    const turnId = `text_${Date.now()}`;
-    appendUserTurn(turnId, cleanText, 'TEXT');
+    const turnId = `${origin.toLowerCase()}_${Date.now()}`;
+    appendUserTurn(turnId, cleanText, origin, currentAttachments);
     conversationHistory.push({ role: 'user', content: cleanText });
 
     setState('thinking', 'Neural inference processing');
@@ -851,11 +1568,13 @@
         cleanText,
         conversationHistory,
         (token, accumulated, extra) => {
-          if (els.liveThinkingCard) els.liveThinkingCard.hidden = true;
-          if (extra && extra.type === 'progress') {
-            setState('thinking', extra.message);
+          if (extra && extra.type === 'sentence' && extra.sentence) {
+            AudioController.enqueueSentence(extra.sentence, extra.emotion_style);
+          } else if (extra && extra.type === 'progress') {
+            if (els.liveThinkingCard) els.liveThinkingCard.hidden = true;
+            setState('processing', extra.message);
             if (!assistantTurnCard) {
-              assistantTurnCard = appendAssistantTurn(turnId, accumulated || 'Right away, sir. Generating document...', 'TEXT');
+              assistantTurnCard = appendAssistantTurn(turnId, accumulated || 'Right away, sir. Generating document...', origin);
             }
             let card = assistantTurnCard.querySelector('.artifact-card');
             if (!card) {
@@ -869,27 +1588,40 @@
             const existingCard = assistantTurnCard.querySelector('.artifact-card');
             if (existingCard) existingCard.remove();
             assistantTurnCard.appendChild(createArtifactCard(extra.artifact));
+          } else if (extra && extra.type === 'cancelled' && assistantTurnCard) {
+            const existingCard = assistantTurnCard.querySelector('.artifact-card');
+            if (existingCard) {
+              const progEl = existingCard.querySelector('.artifact-progress');
+              if (progEl) progEl.textContent = 'Generation aborted by user.';
+              existingCard.dataset.status = 'failed';
+              const stopBtn = existingCard.querySelector('.stop-btn');
+              if (stopBtn) stopBtn.remove();
+            } else {
+              assistantTurnCard.appendChild(createArtifactCard({ status: 'failed', error_message: 'Generation aborted by user.' }));
+            }
           } else if (extra && extra.type === 'error' && assistantTurnCard) {
             const existingCard = assistantTurnCard.querySelector('.artifact-card');
             if (existingCard) existingCard.remove();
             assistantTurnCard.appendChild(createArtifactCard({ status: 'failed', error_message: extra.error || 'Generation failed.' }));
           }
+
           if (!assistantTurnCard) {
-            assistantTurnCard = appendAssistantTurn(turnId, accumulated, 'TEXT');
+            assistantTurnCard = appendAssistantTurn(turnId, accumulated, origin);
           } else {
             const contentHolder = assistantTurnCard.querySelector('.turn-content.mark-text');
-            if (contentHolder) contentHolder.replaceChildren(formatContent(accumulated));
+            if (contentHolder && accumulated) contentHolder.replaceChildren(formatContent(accumulated));
             maybeScrollToBottom(els.markStream);
           }
         },
-        sig
+        sig,
+        fileIds
       );
 
       const replyText = (result && typeof result === 'object') ? result.reply : result;
       const artifact = (result && typeof result === 'object') ? result.artifact : null;
 
       if (!assistantTurnCard) {
-        appendAssistantTurn(turnId, replyText, 'TEXT', artifact);
+        appendAssistantTurn(turnId, replyText, origin, artifact);
       } else {
         const contentHolder = assistantTurnCard.querySelector('.turn-content.mark-text');
         if (contentHolder) contentHolder.replaceChildren(formatContent(replyText));
@@ -901,12 +1633,18 @@
       }
       conversationHistory.push({ role: 'assistant', content: replyText });
 
-      // Return immediately to IDLE. NEVER trigger TTS for typed input!
-      setState('idle', 'Local intelligence online');
+      if (!AudioController.isPlaying && AudioController.queue.length === 0) {
+        if (origin === 'VOICE' && handsFreeActive) {
+          setState('listening', 'Listening for your command');
+          VoiceManager.startListeningWindow(5000);
+        } else {
+          setState('idle', 'Local intelligence online');
+        }
+      }
     } catch (err) {
       if (err.name !== 'AbortError') {
         if (!assistantTurnCard) {
-          appendAssistantTurn(turnId, `I encountered an error processing that: ${err.message}`, 'TEXT');
+          appendAssistantTurn(turnId, `I encountered an error processing that: ${err.message}`, origin);
         } else {
           const existingCard = assistantTurnCard.querySelector('.artifact-card');
           if (existingCard) existingCard.remove();
@@ -919,6 +1657,10 @@
       activeTextAbort = null;
       if (els.msg) els.msg.focus();
     }
+  }
+
+  function handleTypedSubmit(text) {
+    return handleUserSubmit(text, 'TEXT', attachedFiles);
   }
 
   /* ════════════════════════════════════════════════════════════
@@ -946,28 +1688,29 @@
 
       // Real state machine synchronization
       if (currentState !== 'permission') {
-        if (vState === 'SPEAKING') {
+        if (vState === 'SPEAKING' || AudioController.isPlaying) {
           if (currentState !== 'speaking') setState('speaking');
         } else if (vState === 'THINKING' || vState === 'PROCESSING') {
-          if (currentState !== 'thinking') setState('thinking');
+          if (currentState !== 'processing') setState('processing');
         } else if (vState === 'LISTENING_FOR_COMMAND' || vState === 'LISTENING TO COMMAND' || vState === 'LISTENING') {
           if (currentState !== 'listening') {
             setState('listening');
             if (els.captureTitle) els.captureTitle.textContent = 'LISTENING FOR COMMAND';
+            VoiceManager.startListeningWindow(5000);
           }
         } else if (vState === 'TRANSCRIBING') {
-          if (currentState !== 'transcribing') {
-            setState('transcribing');
+          if (currentState !== 'processing') {
+            setState('processing');
             if (els.captureTitle) els.captureTitle.textContent = 'PROCESSING SPEECH';
           }
         } else if (vState === 'GREETING' || vState === 'HEY MARK DETECTED') {
           if (currentState !== 'speaking') setState('speaking', 'Greeting · Active conversation');
         } else if (vState === 'WAKE_WORD_LISTENING' || vState === 'STANDBY') {
-          if (currentState !== 'idle' && !activeTextAbort) {
+          if (currentState !== 'idle' && !activeTextAbort && !AudioController.isPlaying) {
             setState('idle', 'Waiting for “Hey Mark”');
           }
         } else if (vState === 'DISABLED') {
-          if (currentState !== 'idle' && !activeTextAbort) {
+          if (currentState !== 'idle' && !activeTextAbort && !AudioController.isPlaying) {
             setState('idle', 'Hands-free off · Standby');
           }
         } else if (vState === 'MICROPHONE ERROR') {
@@ -977,54 +1720,12 @@
 
       // Synchronize authoritative voice turn into conversation feeds in real time
       if (typeof data.turn_id === 'number' && data.turn_id > lastSeenVoiceTurnId) {
-        const vTurnId = `voice_${data.turn_id}`;
+        lastSeenVoiceTurnId = data.turn_id;
+        const transcript = (data.last_transcript || '').trim();
 
-        // 1. Immediately render user transcript the moment Whisper finishes
-        if (data.last_transcript) {
-          appendUserTurn(vTurnId, data.last_transcript, 'VOICE');
-        }
-
-        // 2. Stream assistant reply progressively during THINKING and SPEAKING
-        const streamReply = data.partial_reply || data.last_reply;
-        if (streamReply) {
-          if (els.liveThinkingCard) els.liveThinkingCard.hidden = true;
-          appendAssistantTurn(vTurnId, streamReply, 'VOICE', data.last_artifact);
-        }
-
-        // 3. Spoken sentence highlighting
-        if (data.current_spoken_sentence && (data.turn_status === 'SPEAKING' || vState === 'SPEAKING')) {
-          const card = els.markStream ? els.markStream.querySelector(`[data-turn-id="${vTurnId}"]`) : null;
-          if (card) {
-            const markBody = card.querySelector('.turn-content.mark-text');
-            if (markBody) {
-              markBody.dataset.speakingSentence = data.current_spoken_sentence;
-            }
-          }
-        }
-
-        // 4. Finalize completed turn
-        if (data.turn_status === 'COMPLETE') {
-          if (els.liveThinkingCard) els.liveThinkingCard.hidden = true;
-          lastSeenVoiceTurnId = data.turn_id;
-          if (data.last_transcript && data.last_reply) {
-            conversationHistory.push({ role: 'user', content: data.last_transcript });
-            conversationHistory.push({ role: 'assistant', content: data.last_reply });
-          }
-          if (data.last_reply) {
-            appendAssistantTurn(vTurnId, data.last_reply, 'VOICE', data.last_artifact);
-          }
-
-          // Return automatically to LISTENING if hands-free is enabled!
-          if (data.hands_free && data.session_active) {
-            setState('listening', 'Listening for next command...');
-          } else if (data.hands_free) {
-            setState('idle', 'Waiting for “Hey Mark”');
-          } else {
-            setState('idle', 'Hands-free off · Standby');
-          }
-        } else if (data.turn_status === 'CANCELLED') {
-          if (els.liveThinkingCard) els.liveThinkingCard.hidden = true;
-          lastSeenVoiceTurnId = data.turn_id;
+        if (transcript && !activeTextAbort) {
+          // Route the final transcribed text from the voice module directly into the unified submission handler
+          handleUserSubmit(transcript, 'VOICE');
         }
       }
     } catch {
@@ -1039,10 +1740,13 @@
      9. EVENT WIRING & KEYBOARD SHORTCUTS
      ════════════════════════════════════════════════════════════ */
   function interruptAll() {
+    AudioController.stop();
+    VoiceManager.stopMediaRecorder();
     if (activeTextAbort) {
       activeTextAbort.abort();
       activeTextAbort = null;
     }
+    Backend.interrupt();
     Backend.stopVoice();
     setState('idle', 'Interrupted · Standby');
   }
@@ -1081,6 +1785,7 @@
   // Mic Button Action
   if (els.mic) {
     els.mic.addEventListener('click', async () => {
+      await VoiceManager.init();
       if (currentState === 'listening') {
         interruptAll();
       } else {
@@ -1093,6 +1798,7 @@
         }
         await Backend.triggerVoice();
         setState('listening', 'Microphone active');
+        VoiceManager.startListeningWindow(5000);
       }
     });
   }
@@ -1152,6 +1858,7 @@
   if (els.clearBtn) {
     els.clearBtn.addEventListener('click', async () => {
       interruptAll();
+      clearAttachedFiles();
       if (els.youStream) els.youStream.replaceChildren();
       if (els.markStream) els.markStream.replaceChildren();
       conversationHistory.length = 0;
@@ -1160,6 +1867,61 @@
       await Backend.clearChat();
       setState('idle', 'Conversation history cleared');
       if (els.msg) els.msg.focus();
+    });
+  }
+
+  // Multimodal File Attachment & Drag-and-Drop
+  let dragCounter = 0;
+  window.addEventListener('dragenter', (e) => {
+    e.preventDefault();
+    dragCounter++;
+    if (els.dropOverlay) {
+      els.dropOverlay.classList.add('active');
+      els.dropOverlay.setAttribute('aria-hidden', 'false');
+    }
+  });
+
+  window.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = 'copy';
+    }
+  });
+
+  window.addEventListener('dragleave', (e) => {
+    e.preventDefault();
+    dragCounter--;
+    if (dragCounter <= 0) {
+      dragCounter = 0;
+      if (els.dropOverlay) {
+        els.dropOverlay.classList.remove('active');
+        els.dropOverlay.setAttribute('aria-hidden', 'true');
+      }
+    }
+  });
+
+  window.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dragCounter = 0;
+    if (els.dropOverlay) {
+      els.dropOverlay.classList.remove('active');
+      els.dropOverlay.setAttribute('aria-hidden', 'true');
+    }
+    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      handleFileUpload(e.dataTransfer.files);
+    }
+  });
+
+  if (els.attachBtn && els.fileInput) {
+    els.attachBtn.addEventListener('click', () => {
+      els.fileInput.click();
+    });
+
+    els.fileInput.addEventListener('change', () => {
+      if (els.fileInput.files && els.fileInput.files.length > 0) {
+        handleFileUpload(els.fileInput.files);
+        els.fileInput.value = '';
+      }
     });
   }
 
@@ -1192,11 +1954,27 @@
   buildScene();
   setState('idle');
 
+  // Warmed up voice manager on user gesture
+  const initVoiceGesture = () => {
+    VoiceManager.init();
+    window.removeEventListener('click', initVoiceGesture);
+    window.removeEventListener('keydown', initVoiceGesture);
+  };
+  window.addEventListener('click', initVoiceGesture);
+  window.addEventListener('keydown', initVoiceGesture);
+
   // Verify backend health
   Backend.checkHealth().then(ok => {
     if (ok) {
       setState('idle');
       if (els.pipeLlmText) els.pipeLlmText.textContent = Backend.model.toUpperCase();
+      // Generation state recovery check on startup/refresh (Requirement 3)
+      Backend.getStatus().then(status => {
+        if (status && status.is_generating) {
+          console.log('[Mark] Active background generation detected. Re-attaching to stream...');
+          attachGenerationStream(status);
+        }
+      }).catch(() => {});
     } else {
       setState('offline');
     }

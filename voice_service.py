@@ -39,6 +39,18 @@ import sounddevice as sd
 
 from tts_engine import TTSEngine
 
+try:
+    from backend.engine import strip_code_and_math_for_tts, SentenceSegmenter
+except ImportError:
+    strip_code_and_math_for_tts = None
+
+try:
+    from backend.emotion import detect_emotion_style, get_emotion_profile, shape_text_for_emotion
+except ImportError:
+    detect_emotion_style = lambda *args, **kwargs: "neutral"
+    get_emotion_profile = None
+    shape_text_for_emotion = None
+
 
 # Explicit Voice State Machine
 class VoiceState:
@@ -52,6 +64,8 @@ class VoiceState:
     THINKING = "THINKING"  # Substate
     GREETING = "GREETING"
     SPEAKING = "SPEAKING"
+    INTERRUPTED = "INTERRUPTED"
+    EXITING = "EXITING"
     ERROR = "MICROPHONE ERROR"
 
 
@@ -122,91 +136,90 @@ class TurnMetrics:
         }
 
 
-class SentenceSegmenter:
-    """
-    Streams tokens into natural sentences for immediate TTS synthesis.
-    Ensures the first sentence is dispatched quickly without waiting for the full LLM answer.
-    Handles abbreviations, decimal points, clause breaks, and code block suppression.
-    """
-    ABBREVIATIONS = {'mr.', 'mrs.', 'ms.', 'dr.', 'prof.', 'sr.', 'jr.', 'vs.', 'etc.', 'e.g.', 'i.e.', 'u.s.'}
+if "SentenceSegmenter" not in globals() or globals()["SentenceSegmenter"] is None:
+    class SentenceSegmenter:
+        """
+        Streams tokens into natural sentences for immediate TTS synthesis.
+        Ensures the first sentence is dispatched quickly without waiting for the full LLM answer.
+        Handles abbreviations, decimal points, clause breaks, and code block suppression.
+        """
+        ABBREVIATIONS = {'mr.', 'mrs.', 'ms.', 'dr.', 'prof.', 'sr.', 'jr.', 'vs.', 'etc.', 'e.g.', 'i.e.', 'u.s.'}
 
-    def __init__(self, min_first_chars=10, min_subsequent_chars=35):
-        self.min_first_chars = min_first_chars
-        self.min_subsequent_chars = min_subsequent_chars
-        self.buffer = ""
-        self.is_first_sentence = True
-        self.in_code_block = False
-        self.code_announced = False
+        def __init__(self, min_first_chars=10, min_subsequent_chars=35):
+            self.min_first_chars = min_first_chars
+            self.min_subsequent_chars = min_subsequent_chars
+            self.buffer = ""
+            self.is_first_sentence = True
+            self.in_code_block = False
+            self.code_announced = False
 
-    def add_token(self, token: str) -> list[str]:
-        # Code fence tracking
-        if "```" in token:
-            if not self.in_code_block:
-                self.in_code_block = True
-                ready = []
-                pre = self._extract_one()
-                if pre:
-                    ready.append(pre)
-                if not self.code_announced:
-                    self.code_announced = True
-                    ready.append("The complete implementation is displayed on your screen.")
-                return ready
-            else:
-                self.in_code_block = False
-                self.buffer = ""
+        def add_token(self, token: str) -> list[str]:
+            # Code fence tracking
+            if "```" in token:
+                if not self.in_code_block:
+                    self.in_code_block = True
+                    ready = []
+                    pre = self._extract_one()
+                    if pre:
+                        ready.append(pre)
+                    if not self.code_announced:
+                        self.code_announced = True
+                        ready.append("The complete implementation is displayed on your screen.")
+                    return ready
+                else:
+                    self.in_code_block = False
+                    self.buffer = ""
+                    return []
+
+            if self.in_code_block:
                 return []
 
-        if self.in_code_block:
-            # Skip code tokens from spoken stream (full code remains in UI chat)
-            return []
+            self.buffer += token
+            ready = []
+            while True:
+                sentence = self._extract_one()
+                if sentence:
+                    ready.append(sentence)
+                    self.is_first_sentence = False
+                else:
+                    break
+            return ready
 
-        self.buffer += token
-        ready = []
-        while True:
-            sentence = self._extract_one()
-            if sentence:
-                ready.append(sentence)
-                self.is_first_sentence = False
-            else:
-                break
-        return ready
-
-    def flush(self) -> list[str]:
-        if self.in_code_block:
+        def flush(self) -> list[str]:
+            if self.in_code_block:
+                self.buffer = ""
+                return []
+            clean = self.buffer.strip()
             self.buffer = ""
-            return []
-        clean = self.buffer.strip()
-        self.buffer = ""
-        return [clean] if clean else []
+            return [clean] if clean else []
 
-    def _extract_one(self) -> str:
-        text = self.buffer
-        min_chars = self.min_first_chars if self.is_first_sentence else self.min_subsequent_chars
+        def _extract_one(self) -> str:
+            text = self.buffer
+            min_chars = self.min_first_chars if self.is_first_sentence else self.min_subsequent_chars
 
-        match = re.search(r'([.!?]+|\n+)\s+', text)
-        if match:
-            end_pos = match.end()
-            candidate = text[:match.start() + len(match.group(1))].strip()
-            last_word = candidate.split()[-1].lower() if candidate.split() else ''
-            if last_word in self.ABBREVIATIONS:
-                return None
-            if re.search(r'\d\.\d', candidate[-4:]):
-                return None
+            match = re.search(r'([.!?]+|\n+)\s+', text)
+            if match:
+                end_pos = match.end()
+                candidate = text[:match.start() + len(match.group(1))].strip()
+                last_word = candidate.split()[-1].lower() if candidate.split() else ''
+                if last_word in self.ABBREVIATIONS:
+                    return None
+                if re.search(r'\d\.\d', candidate[-4:]):
+                    return None
 
-            if len(candidate) >= min_chars or self.is_first_sentence:
-                self.buffer = text[end_pos:]
-                return candidate
+                if len(candidate) >= min_chars or self.is_first_sentence:
+                    self.buffer = text[end_pos:]
+                    return candidate
 
-        # If buffer is getting long without punctuation, split at clause break (, ; :)
-        if len(text) > 100:
-            clause_match = re.search(r'([,;:]+)\s+', text[min_chars:])
-            if clause_match:
-                split_idx = min_chars + clause_match.end()
-                candidate = text[:min_chars + clause_match.start() + len(clause_match.group(1))].strip()
-                self.buffer = text[split_idx:]
-                return candidate
+            if len(text) > 100:
+                clause_match = re.search(r'([,;:]+)\s+', text[min_chars:])
+                if clause_match:
+                    split_idx = min_chars + clause_match.end()
+                    candidate = text[:min_chars + clause_match.start() + len(clause_match.group(1))].strip()
+                    self.buffer = text[split_idx:]
+                    return candidate
 
-        return None
+            return None
 
 
 class VoiceTurn:
@@ -410,7 +423,7 @@ class VoiceService:
             if self.current_turn and self.current_turn.state == "SPEAKING":
                 self._log_turn(self.current_turn, "STOP_SPEAKING")
         self._refractory_drain(duration=0.3)
-        if self.state == VoiceState.SPEAKING:
+        if self.state in (VoiceState.SPEAKING, VoiceState.INTERRUPTED):
             if self.session_active and self.enabled:
                 self.state = VoiceState.LISTENING_FOR_COMMAND
             elif self.enabled:
@@ -424,12 +437,13 @@ class VoiceService:
             return
 
         print("[VoiceService] Ending conversation session.")
+        self.state = VoiceState.EXITING
         self.cancel_active_turn("end_session")
         self.session_active = False
 
         if speak_goodbye and self.enabled and not self._stop_event.is_set():
             self.state = VoiceState.SPEAKING
-            self._speak_text("Goodbye! Feel free to say Hey Mark whenever you need me.")
+            self._speak_text("Goodbye! Feel free to say Hey Mark whenever you need me.", emotion_style="warm_friendly")
 
         if self.enabled:
             self.state = VoiceState.WAKE_WORD_LISTENING
@@ -556,18 +570,34 @@ class VoiceService:
         except Exception as exc:
             print(f"[VoiceService] Chime playback warning: {exc}")
 
-    def _speak_text(self, text: str, cancel_token=None, job_id=None):
+    def _speak_text(self, text: str, cancel_token=None, job_id=None, emotion_style=None):
         if not text:
             return
 
         self.state = VoiceState.SPEAKING
         self._muted = True
         try:
-            self.tts_engine.speak(text, job_id=job_id, cancel_token=cancel_token)
+            self.tts_engine.speak(text, job_id=job_id, cancel_token=cancel_token, emotion_style=emotion_style)
         except Exception as exc:
             print(f"[VoiceService] Spoken output error: {exc}")
         finally:
             self._refractory_drain(duration=0.5)
+
+    def _activate_session_and_greet(self, gen: int):
+        """Transitions to GREETING, plays activation chime, speaks greeting, and enters LISTENING_FOR_COMMAND."""
+        self.session_active = True
+        self.session_last_activity = time.time()
+        self.state = VoiceState.GREETING
+        self._play_activation_chime()
+        time.sleep(0.18)
+        if not self.enabled or self._worker_generation != gen or self._stop_event.is_set():
+            return
+        if self.greeting_text:
+            self._speak_text(self.greeting_text, emotion_style="warm_friendly")
+        if self.enabled and self.session_active and self._worker_generation == gen:
+            self.state = VoiceState.LISTENING_FOR_COMMAND
+            self.session_last_activity = time.time()
+            print("[VoiceService] Greeting finished. Now LISTENING FOR COMMAND.")
 
     def _transcribe(self, audio, beam_size=2):
         if not self.transcribe_fn:
@@ -681,12 +711,13 @@ class VoiceService:
 
                     self.session_active = True
                     self.session_last_activity = time.time()
-                    self.state = VoiceState.LISTENING_FOR_COMMAND
 
                     if trailing_audio is not None and len(trailing_audio) > int(self.sample_rate * 0.3):
+                        self.state = VoiceState.LISTENING_FOR_COMMAND
                         self.barge_in_audio = trailing_audio
-
-                    threading.Thread(target=self._play_activation_chime, daemon=True).start()
+                        threading.Thread(target=self._play_activation_chime, daemon=True).start()
+                    else:
+                        self._activate_session_and_greet(gen)
                     continue
 
                 # Streaming acoustic spotter for "Hey Mark" / "Hi Mark"
@@ -770,13 +801,13 @@ class VoiceService:
                                     with self._turn_lock:
                                         self.current_turn = turn
                                     self._process_command(turn, gen)
-                                else:
+                                elif trailing_audio is not None and len(trailing_audio) > int(self.sample_rate * 0.25):
                                     self.state = VoiceState.LISTENING_FOR_COMMAND
-                                    if trailing_audio is not None and len(trailing_audio) > int(self.sample_rate * 0.25):
-                                        self.barge_in_audio = trailing_audio
+                                    self.barge_in_audio = trailing_audio
                                     threading.Thread(target=self._play_activation_chime, daemon=True).start()
                                     self.session_last_activity = time.time()
-                                    print("[VoiceService] Wake word active. Now LISTENING FOR COMMAND.")
+                                else:
+                                    self._activate_session_and_greet(gen)
                                 continue
 
                         if not is_interim:
@@ -971,12 +1002,37 @@ class VoiceService:
             self.state = VoiceState.LISTENING_FOR_COMMAND
             return
 
+        # Anti-self-hearing filter: reject transcripts that are substrings or high-overlap echoes of assistant speech
+        if self.last_reply:
+            clean_last_reply = re.sub(r"[^\w\s]", "", self.last_reply.lower()).strip()
+            if clean_transcript and len(clean_transcript) >= 4 and clean_transcript in clean_last_reply:
+                print(f"[VoiceService] Anti-self-hearing: Discarded microphone echo of assistant speech ('{clean_transcript}').")
+                turn.cancel("self_hearing_echo")
+                self.state = VoiceState.LISTENING_FOR_COMMAND
+                return
+            t_words = set(clean_transcript.split())
+            r_words = set(clean_last_reply.split())
+            if len(t_words) >= 4 and t_words.issubset(r_words):
+                print(f"[VoiceService] Anti-self-hearing: Discarded token subset echo of assistant speech ('{clean_transcript}').")
+                turn.cancel("self_hearing_echo")
+                self.state = VoiceState.LISTENING_FOR_COMMAND
+                return
+
+        if self.greeting_text:
+            clean_greeting = re.sub(r"[^\w\s]", "", self.greeting_text.lower()).strip()
+            if clean_transcript and len(clean_transcript) >= 4 and clean_transcript in clean_greeting:
+                print(f"[VoiceService] Anti-self-hearing: Discarded microphone echo of greeting ('{clean_transcript}').")
+                turn.cancel("self_hearing_echo")
+                self.state = VoiceState.LISTENING_FOR_COMMAND
+                return
+
         print(f"[VoiceService] Recognized: '{transcript}'")
 
         # Check for explicit session exit commands
         for pattern in EXIT_PATTERNS:
             if re.search(pattern, clean_transcript):
                 self._log_turn(turn, "EXIT_PHRASE")
+                self.state = VoiceState.EXITING
                 self.end_session(speak_goodbye=True)
                 return
 
@@ -1028,6 +1084,10 @@ class VoiceService:
             if not turn.is_cancelled() and self._worker_generation == gen:
                 self.current_spoken_sentence = sentence_text
 
+        # Determine emotional style based on user's input transcript
+        turn_emotion_style = detect_emotion_style(turn.transcript)
+        self._log_turn(turn, "EMOTION_DETECTED", f"style={turn_emotion_style}")
+
         # Start concurrent TTS streaming player thread
         tts_finished = threading.Event()
 
@@ -1039,6 +1099,7 @@ class VoiceService:
                         sentence_queue,
                         cancel_token=turn.cancel_event,
                         job_id=f"turn_{turn.turn_id}",
+                        emotion_style=turn_emotion_style,
                         on_playback_start=on_playback_started,
                         on_sentence_play=on_sentence_playing
                     )
@@ -1054,7 +1115,8 @@ class VoiceService:
                     self.tts_engine.speak(
                         full_text,
                         cancel_token=turn.cancel_event,
-                        job_id=f"turn_{turn.turn_id}"
+                        job_id=f"turn_{turn.turn_id}",
+                        emotion_style=turn_emotion_style
                     )
             except Exception as e:
                 print(f"[VoiceService] TTS worker error: {e}")
@@ -1142,6 +1204,7 @@ class VoiceService:
                         barge_in_chunks.append(flat)
                         if barge_in_consecutive >= 3:
                             print(f"[VoiceService] Barge-in detected (rms={rms:.4f})! Halting speech playback.")
+                            self.state = VoiceState.INTERRUPTED
                             turn.cancel("barge_in")
                             self.tts_engine.stop()
                             try:
