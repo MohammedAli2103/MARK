@@ -179,7 +179,7 @@ WHISPER_DEVICE, WHISPER_COMPUTE_TYPE = _detect_whisper_device()
 _whisper_model = None
 _whisper_lock = threading.Lock()
 
-_conversation_history = conversation_manager.get_raw_history()
+_conversation_history = list(conversation_manager.get_raw_history())[-60:]
 _conversation_lock = threading.Lock()
 _llm_cancel_event = threading.Event()
 

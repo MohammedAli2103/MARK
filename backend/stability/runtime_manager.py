@@ -375,9 +375,9 @@ class ResourceMonitor:
             from backend.model_router.lifecycle import model_lifecycle_manager
             lc = model_lifecycle_manager.get_status()
             vram = lc.get("vram") or {}
-            v_tot = vram.get("vram_total_mb")
-            v_used = vram.get("vram_used_mb")
-            v_free = vram.get("vram_free_mb")
+            v_tot = vram.get("total_mb") if vram.get("total_mb") is not None else vram.get("vram_total_mb")
+            v_used = vram.get("used_mb") if vram.get("used_mb") is not None else vram.get("vram_used_mb")
+            v_free = vram.get("free_mb") if vram.get("free_mb") is not None else vram.get("vram_free_mb")
             gpu_info = {
                 "name": vram.get("gpu_name") or "Unknown GPU",
                 "vram_total_mb": v_tot,
@@ -385,7 +385,7 @@ class ResourceMonitor:
                 "vram_free_mb": v_free,
                 "vram_percent": round((v_used / v_tot) * 100.0, 1) if (v_tot and v_used is not None) else None,
             }
-            loaded = lc.get("loaded_models") or []
+            loaded = vram.get("loaded_models") or lc.get("loaded_models") or []
             leases = lc.get("active_leases") or {}
             last_t = lc.get("recent_transitions") or []
             if any(v > 0 for v in leases.values()):
@@ -397,7 +397,12 @@ class ResourceMonitor:
             else:
                 load_state = "unloaded"
             ollama_status["loaded_models"] = loaded
-            ollama_status["active_model"] = lc.get("active_model") or ollama_status["active_model"]
+            ollama_status["active_model"] = (
+                (loaded[0].get("name") if loaded else None)
+                or lc.get("tracked_active_model")
+                or lc.get("active_model")
+                or ollama_status["active_model"]
+            )
             ollama_status["model_loading_status"] = load_state
             ollama_status["running"] = len(loaded) > 0 or bool(lc.get("installed_models"))
         except Exception as exc:

@@ -148,7 +148,10 @@ class OperatorEngine:
                 confidence=0.98,
             )
 
-        if re.search(r"\b(?:memory\s+status|memory\s+diagnostics|ram\s+status|ram\s+usage|how\s+much\s+ram)\b", low):
+        if re.search(
+            r"^(?:mark,?\s*)?(?:check|show|get|display|report|what(?:'s| is)(?:\s+my|\s+the)?|how\s+much)\s+(?:the\s+|my\s+|current\s+)?(?:system\s+)?(?:memory\s+status|memory\s+diagnostics|ram\s+status|ram\s+usage|free\s+ram|available\s+ram)\b|^(?:mark,?\s*)?(?:memory\s+status|memory\s+diagnostics|ram\s+status)\b",
+            low,
+        ):
             from backend.stability.runtime_manager import resource_monitor
             diag = resource_monitor.get_detailed_diagnostics()
             ram = diag["ram"]
