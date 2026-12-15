@@ -410,7 +410,6 @@ def internal_transcribe(audio_input, beam_size=1):
 
 
 def commit_conversation_turn(user_msg: str, assistant_reply: str):
-    global _conversation_history
     if not user_msg or not assistant_reply:
         return
     remember_assistant_output(assistant_reply)
@@ -418,7 +417,7 @@ def commit_conversation_turn(user_msg: str, assistant_reply: str):
         _conversation_history.append({"role": "user", "content": user_msg})
         _conversation_history.append({"role": "assistant", "content": assistant_reply})
         if len(_conversation_history) > 60:
-            _conversation_history = _conversation_history[-60:]
+            del _conversation_history[:-60]
     conversation_manager.append_turn("user", user_msg)
     conversation_manager.append_turn("assistant", assistant_reply)
 
@@ -441,7 +440,7 @@ def internal_chat(
 
     with _conversation_lock:
         if history:
-            _conversation_history = list(history)
+            _conversation_history[:] = list(history)[-60:]
             conversation_manager.set_history_from_list(history)
         current_history = list(_conversation_history)
 
@@ -2492,6 +2491,7 @@ class MarkHandler(BaseHTTPRequestHandler):
                     route="direct_response",
                 )
                 is_search, search_query = (False, None)
+                web_results = []
                 if is_weather_query(message):
                     w_res = fetch_weather_open_meteo(message)
                     if not w_res:
@@ -2511,8 +2511,6 @@ class MarkHandler(BaseHTTPRequestHandler):
                 elif attached_docs or always_search:
                     is_search, search_query = detect_web_search_intent(message, always_search=always_search)
 
-                if not web_results:
-                    web_results = []
                 if is_search and search_query:
                     trace.t_search_start = time.perf_counter()
                     send_sse({
@@ -2916,9 +2914,8 @@ def _register_runtime_memory_hooks():
     def _cleanup_components(aggressive: bool):
         trimmed = False
         with _conversation_lock:
-            global _conversation_history
             if len(_conversation_history) > 30:
-                _conversation_history = _conversation_history[-30:]
+                del _conversation_history[:-30]
                 trimmed = True
         freed_whisper = False
         if aggressive:
