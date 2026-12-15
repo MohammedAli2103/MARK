@@ -51,7 +51,7 @@ class MockStreamingTTS:
         fake_audio = np.zeros(1600, dtype=np.float32)
         return fake_audio, 16000, 0.1, text
 
-    def speak_stream(self, sentence_source, voice=None, job_id=None, cancel_token=None, on_playback_start=None, on_sentence_play=None, on_finish_callback=None):
+    def speak_stream(self, sentence_source, voice=None, job_id=None, cancel_token=None, on_playback_start=None, on_sentence_play=None, on_finish_callback=None, **kwargs):
         self.is_speaking_val = True
         first = True
         idx = 0
@@ -87,7 +87,7 @@ class MockStreamingTTS:
             on_finish_callback()
         return True
 
-    def speak(self, text, voice=None, job_id=None, cancel_token=None, on_finish_callback=None):
+    def speak(self, text, voice=None, job_id=None, cancel_token=None, on_finish_callback=None, **kwargs):
         self.is_speaking_val = True
         self.played_segments.append((time.time(), 0, text))
         time.sleep(0.05)
@@ -288,7 +288,8 @@ class TestMarkVoicePipelineV3(unittest.TestCase):
             self.assertEqual(_conversation_history[-1]["content"], "1+1 equals 2.")
 
     def test_12_hands_free_listening_resumes_after_completion(self):
-        """Req 12: Hands-free listening resumes after successful completion."""
+        """Req 12 & Part 2D: Default returns to IDLE after speaking; opt-in continuous mode resumes LISTENING."""
+        from voice_service import canonical_voice_state
         vs = VoiceService(chat_fn=lambda p, stream_callback=None: "Hello there!")
         vs.tts_engine = MockStreamingTTS()
         vs.session_id = "test_hf"
@@ -299,8 +300,20 @@ class TestMarkVoicePipelineV3(unittest.TestCase):
         turn.transcript = "hello"
         vs._process_command(turn, vs._worker_generation)
 
-        # Must return to LISTENING_FOR_COMMAND in active session
-        self.assertEqual(vs.state, VoiceState.LISTENING_FOR_COMMAND)
+        # Default behavior (Part 1 #5 & Part 2D): return to IDLE standby
+        self.assertEqual(canonical_voice_state(vs.state), VoiceState.IDLE)
+        self.assertFalse(vs.session_active)
+
+        # Opt-in continuous mode can resume LISTENING_FOR_COMMAND when enabled explicitly
+        vs2 = VoiceService(chat_fn=lambda p, stream_callback=None: "Hello again!", auto_listen_after_response=True)
+        vs2.tts_engine = MockStreamingTTS()
+        vs2.session_id = "test_hf2"
+        vs2.enabled = True
+        vs2.session_active = True
+        t2 = VoiceTurn("test_hf2", 2)
+        t2.transcript = "hello again"
+        vs2._process_command(t2, vs2._worker_generation)
+        self.assertEqual(vs2.state, VoiceState.LISTENING_FOR_COMMAND)
 
     def test_13_empty_or_invalid_transcription_handled_safely(self):
         """Req 13: Empty or invalid transcriptions are discarded safely."""

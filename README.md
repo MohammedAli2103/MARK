@@ -12,25 +12,26 @@ The project explores local model integration, Python-based backend development, 
 
 ## 🚀 Key Features
 
-- **Local AI Integration** — Uses Ollama to run supported language models locally.
-- **LLM Experimentation** — Supports experimentation with models such as Qwen, depending on the local configuration.
-- **PDF Generation** — Includes a PDF generation backend focused on producing structured documents.
-- **Python Backend** — Implements backend functionality using Python.
-- **Document Quality Testing** — Includes tests for evaluating PDF creation workflows.
-- **Extensible Architecture** — Designed to evolve as additional assistant capabilities are developed.
-
-> Feature availability depends on the current implementation and local configuration. Consult the source code for the exact capabilities supported by your version.
+- **Local AI Integration** — Powered by Ollama (`qwen3.5:4b` default chat, `qwen2.5-coder:7b` code engine).
+- **Multi-Provider Web Research** — Cascading multi-tier search engine featuring SearXNG (primary), DuckDuckGo DDGS and HTML scraper, Wikipedia Search API, GDELT 2.0 Global News, Curated Tech RSS (BBC, Ars Technica, The Verge), and optional Brave Search API.
+- **Deep Page Reading & Extraction** — Trafilatura article extraction engine with BeautifulSoup fallback, passage relevance reranking, token safeguards (2,000 tokens/URL), and prompt-injection sanitization.
+- **Specialized Live Retrieval** — Zero-key Open-Meteo meteorological integration (live observations, feels-like, wind, rain probability, hourly/daily forecasts, sunrise/sunset) and authoritative embedded MCU hardware specification resolver (STM32, ESP32).
+- **Factual & Mathematical Verification** — Automated claim extraction, cross-source independent domain corroboration, citation sanitization, deterministic safe AST-based arithmetic verification, and honest embedded firmware execution disclaimers.
+- **Research-Grounded PDF Engine** — Staged outline and section generation with live research grounding, WeasyPrint styling, dynamic typography, and zero-placeholder guarantees.
+- **Voice Pipeline & Transparent Progress** — Always-on voice with openWakeWord, Faster-Whisper transcription, Kokoro-82M TTS, real-time barge-in, and granular progress reporting (`searching_web`, `reading_sources`, `verifying_claims`, `creating_pdf`, `validating_pdf`).
 
 ## 🛠️ Technology Stack
 
 | Technology | Purpose |
 |---|---|
-| Python | Backend development and application logic |
-| Ollama | Local language-model runtime |
-| Qwen | Supported local AI model family |
-| Git & GitHub | Version control and project hosting |
-
-Additional technologies may be used by individual modules.
+| Python 3.10+ | Backend runtime and application logic |
+| Ollama | Local LLM inference engine (`qwen3.5:4b`, `qwen2.5-coder:7b`) |
+| SearXNG | Self-hosted open-source metasearch engine (primary web provider) |
+| Trafilatura | High-precision web page article and text extraction |
+| Open-Meteo | Real-time global meteorological observations and forecasts |
+| WeasyPrint | HTML/CSS to print-grade PDF rendering engine |
+| Kokoro-82M & openWakeWord | Ultra-low latency voice synthesis, acoustic spotting, and wake-word |
+| Faster-Whisper | Local GPU/CPU speech-to-text transcription |
 
 ## 💻 Getting Started
 
@@ -38,76 +39,64 @@ Additional technologies may be used by individual modules.
 
 Install the following software before running Mark:
 
-- Python 3.10 or a compatible version required by the project dependencies
-- Git
-- Ollama, if using local LLM functionality
-- A compatible model downloaded through Ollama
+- Python 3.10 or compatible (.venv provided)
+- Ollama with required models (`qwen3.5:4b`, `qwen2.5-coder:7b`)
+- GTK3 runtime (for WeasyPrint PDF generation on Windows)
+- Docker (optional, for local SearXNG metasearch instance)
 
-Check the project's dependency files and source code for the exact Python version and model requirements.
+### 1. Configure Local AI Models
 
-### 1. Clone the repository
-
-```bash
-git clone https://github.com/MohammedAli2103/Mark.git
-cd Mark
-```
-
-If the repository is private, ensure you have the required GitHub access.
-
-### 2. Create a virtual environment
-
-**Windows:**
-
-```powershell
-python -m venv .venv
-.venv\Scripts\Activate.ps1
-```
-
-If PowerShell blocks activation, consult the Python virtual-environment documentation or activate the environment through Command Prompt.
-
-### 3. Install dependencies
-
-If the repository contains a `requirements.txt` file:
-
-```bash
-python -m pip install -r requirements.txt
-```
-
-If it uses another dependency manager, follow the instructions for that configuration instead.
-
-### 4. Configure local AI
-
-If the current version uses Ollama, install and start Ollama, then download a compatible model.
-
-For example, if the project is configured for Qwen 3.5 4B:
+Ensure Ollama is running and download the models:
 
 ```bash
 ollama pull qwen3.5:4b
+ollama pull qwen2.5-coder:7b
 ```
 
-Verify the exact model identifier against your installed Ollama library and the project's configuration. Mark may require a different model depending on how it is configured.
+### 2. (Optional) Run SearXNG Metasearch Engine
 
-### 5. Run the application
-
-Inspect the application's entry point and configuration before running it. If `app.py` is the intended entry point, try:
+Mark includes a primary SearXNG provider. To run SearXNG locally via Docker:
 
 ```bash
-python app.py
+docker run -d --name searxng -p 8080:8080 -v "%cd%\searxng:/etc/searxng" searxng/searxng:latest
 ```
 
-If additional environment variables, services, or configuration files are required, configure them according to the project's documentation.
+*Note: If SearXNG is not running or unreachable, Mark automatically cascades to DuckDuckGo, Wikipedia, GDELT, and Curated RSS feeds without any disruption.*
 
-## 🧪 Testing
+You can also point Mark to any remote or existing SearXNG instance using the `SEARXNG_URL` environment variable in `.env`:
 
-The repository includes PDF creation tests.
-
-If the test suite uses Python's `pytest` framework, run:
-
-```bash
-python -m pytest
+```env
+SEARXNG_URL=http://localhost:8080
+BRAVE_SEARCH_API_KEY=your_optional_brave_api_key_here
 ```
 
-Otherwise, use the testing framework specified by the project.
+### 3. Run the Application
+
+Start the Mark assistant server:
+
+```powershell
+.\.venv\Scripts\python.exe app.py
+```
+
+Mark will launch on `http://127.0.0.1:8765`.
+
+## 🧪 Testing and Acceptance
+
+Run the comprehensive research, verification, and regression test suites:
+
+```powershell
+# Master Acceptance Test Suite (Tests A through I)
+.\.venv\Scripts\python.exe test_advanced_research_upgrade.py
+
+# Web Pipeline & Scraping Suite
+.\.venv\Scripts\python.exe test_web_pipeline.py
+
+# System End-to-End Suite
+.\.venv\Scripts\python.exe tests/test_system_e2e.py
+
+# Code Execution & Firmware Verification Suite
+.\.venv\Scripts\python.exe test_code_execution_engine.py
+```
 
 ## 📁 Project Structure
 

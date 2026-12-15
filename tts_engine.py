@@ -24,7 +24,7 @@ except ImportError:
     shape_text_for_emotion = None
 
 class TTSEngine:
-    def __init__(self, model_dir=None, voice="bm_lewis", speed=1.0):
+    def __init__(self, model_dir=None, voice="bm_lewis", speed=1.25):
         self.voice = voice
         self.speed = speed
         self._kokoro = None
@@ -32,7 +32,9 @@ class TTSEngine:
         self._is_speaking = False
         self._lock = threading.Lock()
         self._job_counter = 0
+        self._playback_seq = 0
         self._active_job_id = None
+        self._active_playback_id = None
         self._active_cancel_event = None
 
         if model_dir is None:
@@ -154,7 +156,9 @@ class TTSEngine:
 
     def stop(self):
         """Interrupt and cease current speech playback immediately."""
+        self._playback_seq += 1
         self._active_job_id = None
+        self._active_playback_id = None
         if self._active_cancel_event:
             self._active_cancel_event.set()
         try:
@@ -170,6 +174,9 @@ class TTSEngine:
 
     def is_speaking(self) -> bool:
         return self._is_speaking
+
+    def get_active_playback_id(self):
+        return self._active_playback_id
 
     def synthesize_chunk(self, text: str, voice=None, emotion_style=None, speed=None):
         """
@@ -230,6 +237,7 @@ class TTSEngine:
         sentence_source,
         voice=None,
         job_id=None,
+        playback_id=None,
         cancel_token=None,
         emotion_style=None,
         on_playback_start=None,
@@ -244,8 +252,11 @@ class TTSEngine:
         """
         with self._lock:
             self._job_counter += 1
+            self._playback_seq += 1
             current_job_id = str(job_id) if job_id is not None else f"tts_{self._job_counter}"
+            current_playback_id = str(playback_id) if playback_id is not None else f"pb_{self._playback_seq}"
             self._active_job_id = current_job_id
+            self._active_playback_id = current_playback_id
             job_cancel = threading.Event()
             self._active_cancel_event = job_cancel
 
@@ -255,6 +266,8 @@ class TTSEngine:
                 if cancel_token and cancel_token.is_set():
                     return True
                 if self._active_job_id != current_job_id:
+                    return True
+                if self._active_playback_id != current_playback_id:
                     return True
                 return False
 
@@ -432,6 +445,8 @@ class TTSEngine:
                 self._is_speaking = False
                 if self._active_job_id == current_job_id:
                     self._active_job_id = None
+                if self._active_playback_id == current_playback_id:
+                    self._active_playback_id = None
                 if on_finish_callback and completed:
                     try:
                         on_finish_callback()
@@ -440,7 +455,7 @@ class TTSEngine:
 
             return completed
 
-    def speak(self, text: str, voice=None, job_id=None, cancel_token=None, emotion_style=None, on_finish_callback=None) -> bool:
+    def speak(self, text: str, voice=None, job_id=None, playback_id=None, cancel_token=None, emotion_style=None, on_finish_callback=None) -> bool:
         """
         Synthesizes and speaks text out loud using pipelined background pre-synthesis.
         Guarantees strict cancellation check at every stage and immediate audio interruption.
@@ -457,6 +472,7 @@ class TTSEngine:
             iter(chunks),
             voice=voice,
             job_id=job_id,
+            playback_id=playback_id,
             cancel_token=cancel_token,
             emotion_style=emotion_style,
             on_finish_callback=on_finish_callback

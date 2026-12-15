@@ -140,7 +140,28 @@ def validate_pdf(
             if h_words and not any(w.lower() in all_text.lower() for w in h_words):
                 errors.append(f"Major section heading '{h}' not found in extracted PDF text.")
 
-    # 5. Metadata verification
+    # 5. Placeholder & Content Quality Verification
+    is_resume = "resume" in getattr(expected_doc.style, "template", "").lower()
+    from backend.pdf.quality_inspector import detect_unresolved_placeholders, detect_missing_promised_elements
+    unresolved_in_pdf = detect_unresolved_placeholders(all_text, is_resume=is_resume)
+    if unresolved_in_pdf:
+        errors.append(f"PDF contains unresolved placeholders in extracted text: {unresolved_in_pdf[:5]}")
+
+    blocks_to_check = [
+        {"type": b.type, "data": b.data}
+        for b in expected_doc.blocks
+    ] if expected_doc and getattr(expected_doc, "blocks", None) else all_text
+
+    missing_elements = detect_missing_promised_elements(
+        blocks_to_check,
+        prompt=expected_title,
+        title=expected_title,
+        subtitle=getattr(expected_doc.meta, "subtitle", "") or "",
+    )
+    if missing_elements:
+        errors.extend(missing_elements)
+
+    # 6. Metadata verification
     meta = reader.metadata
     if meta:
         pdf_title = meta.title or ""

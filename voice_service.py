@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from typing import Optional
 
 # Configure local CUDA runtime for CTranslate2 / Whisper GPU acceleration
 def _setup_cuda_env():
@@ -51,22 +52,54 @@ except ImportError:
     get_emotion_profile = None
     shape_text_for_emotion = None
 
+from backend.voice import (
+    VoicePipelineConfig,
+    VoiceIntelligencePipeline,
+    LanguageIdentifier,
+    voice_pipeline_config,
+)
 
-# Explicit Voice State Machine
+
+# Explicit Voice State Machine (Canonical + Legacy Aliases preserved)
 class VoiceState:
     DISABLED = "DISABLED"
+    IDLE = "IDLE"
     STANDBY = "STANDBY"
-    WAKE_WORD_LISTENING = "WAKE WORD LISTENING"  # Alias
+    WAKE_WORD_LISTENING = "WAKE WORD LISTENING"  # Legacy alias mapped to IDLE canonically
+    WAKE_WORD_DETECTED = "WAKE_WORD_DETECTED"
     LISTENING = "LISTENING"
-    LISTENING_FOR_COMMAND = "LISTENING FOR COMMAND"  # Alias
+    LISTENING_FOR_COMMAND = "LISTENING FOR COMMAND"  # Legacy alias mapped to LISTENING canonically
     PROCESSING = "PROCESSING"
     TRANSCRIBING = "TRANSCRIBING"  # Substate
     THINKING = "THINKING"  # Substate
     GREETING = "GREETING"
     SPEAKING = "SPEAKING"
+    INTERRUPT_VALIDATION = "INTERRUPT_VALIDATION"
     INTERRUPTED = "INTERRUPTED"
     EXITING = "EXITING"
     ERROR = "MICROPHONE ERROR"
+    ERROR_RECOVERY = "ERROR_RECOVERY"
+
+
+def canonical_voice_state(state: str) -> str:
+    """Maps legacy and detailed internal states to the 8 canonical state-machine states."""
+    if state in (VoiceState.IDLE, VoiceState.STANDBY, VoiceState.WAKE_WORD_LISTENING, VoiceState.DISABLED, VoiceState.EXITING):
+        return VoiceState.IDLE
+    if state in (VoiceState.WAKE_WORD_DETECTED, VoiceState.GREETING):
+        return VoiceState.WAKE_WORD_DETECTED
+    if state in (VoiceState.LISTENING, VoiceState.LISTENING_FOR_COMMAND):
+        return VoiceState.LISTENING
+    if state in (VoiceState.PROCESSING, VoiceState.TRANSCRIBING, VoiceState.THINKING):
+        return VoiceState.PROCESSING
+    if state == VoiceState.SPEAKING:
+        return VoiceState.SPEAKING
+    if state == VoiceState.INTERRUPT_VALIDATION:
+        return VoiceState.INTERRUPT_VALIDATION
+    if state == VoiceState.INTERRUPTED:
+        return VoiceState.INTERRUPTED
+    if state in (VoiceState.ERROR, VoiceState.ERROR_RECOVERY):
+        return VoiceState.ERROR_RECOVERY
+    return VoiceState.IDLE
 
 
 EXIT_PATTERNS = [
@@ -82,6 +115,9 @@ EXIT_PATTERNS = [
     r"\bthats all\b",
     r"\bthat is all\b",
     r"\bstop listening\b",
+    r"\bplease stop\b",
+    r"\bstop mark\b",
+    r"\bstop\b",
     r"\bexit\b",
     r"\bquit\b",
 ]
@@ -145,7 +181,7 @@ if "SentenceSegmenter" not in globals() or globals()["SentenceSegmenter"] is Non
         """
         ABBREVIATIONS = {'mr.', 'mrs.', 'ms.', 'dr.', 'prof.', 'sr.', 'jr.', 'vs.', 'etc.', 'e.g.', 'i.e.', 'u.s.'}
 
-        def __init__(self, min_first_chars=10, min_subsequent_chars=35):
+        def __init__(self, min_first_chars=6, min_subsequent_chars=10):
             self.min_first_chars = min_first_chars
             self.min_subsequent_chars = min_subsequent_chars
             self.buffer = ""
@@ -197,7 +233,7 @@ if "SentenceSegmenter" not in globals() or globals()["SentenceSegmenter"] is Non
             text = self.buffer
             min_chars = self.min_first_chars if self.is_first_sentence else self.min_subsequent_chars
 
-            match = re.search(r'([.!?]+|\n+)\s+', text)
+            match = re.search(r'([.!?]+|\n+)(\s+|$)', text)
             if match:
                 end_pos = match.end()
                 candidate = text[:match.start() + len(match.group(1))].strip()
@@ -211,7 +247,7 @@ if "SentenceSegmenter" not in globals() or globals()["SentenceSegmenter"] is Non
                     self.buffer = text[end_pos:]
                     return candidate
 
-            if len(text) > 100:
+            if len(text) > 80:
                 clause_match = re.search(r'([,;:]+)\s+', text[min_chars:])
                 if clause_match:
                     split_idx = min_chars + clause_match.end()
@@ -254,12 +290,18 @@ class VoiceService:
         wake_transcribe_fn=None,
         microphone_device=None,
         sample_rate=16000,
-        silence_threshold=1.2,
+        silence_threshold=0.5,
         session_timeout=60.0,
         max_duration=30.0,
         energy_threshold=0.008,
         greeting_text="Hi! How can I assist you today?",
         client_lease_timeout=25.0,
+        turn_id_fn=None,
+        lid_fn=None,
+        lid_model_fn=None,
+        pipeline=None,
+        voice_config: Optional[VoicePipelineConfig] = None,
+        auto_listen_after_response: Optional[bool] = None,
     ):
         self.transcribe_fn = transcribe_fn
         self.chat_fn = chat_fn
@@ -273,6 +315,13 @@ class VoiceService:
         self.energy_threshold = energy_threshold
         self.greeting_text = greeting_text
         self.client_lease_timeout = client_lease_timeout
+        self.turn_id_fn = turn_id_fn
+        self.voice_config = voice_config or voice_pipeline_config
+        self.auto_listen_after_response = bool(
+            self.voice_config.auto_listen_after_response
+            if auto_listen_after_response is None
+            else auto_listen_after_response
+        )
 
         self.state = VoiceState.DISABLED
         self.enabled = False
@@ -293,6 +342,10 @@ class VoiceService:
         self._worker_thread = None
         self._stop_event = threading.Event()
         self._muted = False
+        self.headphones_mode: bool = False
+        self._event_lock = threading.Lock()
+        self._event_subscribers = []
+        self.last_rejected_interrupt = None
 
         # Client lease tracking (prevents orphan mic processing when tabs close)
         self._last_client_heartbeat = time.time()
@@ -308,6 +361,21 @@ class VoiceService:
         # Initialize TTS Engine (Kokoro neural with SAPI fallback)
         self.tts_engine = TTSEngine()
 
+        # Multi-stage audio pipeline (VAD -> Denoise -> Speaker Verification -> Language ID -> Whisper)
+        if pipeline is not None:
+            self.pipeline = pipeline
+        else:
+            lid = LanguageIdentifier(
+                config=self.voice_config,
+                lid_fn=lid_fn,
+                whisper_model_provider=lid_model_fn,
+            )
+            self.pipeline = VoiceIntelligencePipeline(
+                config=self.voice_config,
+                language_id=lid,
+                transcribe_fn=transcribe_fn,
+            )
+
         # Low-latency wake word detectors: openWakeWord ONNX + Whisper tiny.en acoustic spotter
         self._oww_model = None
         self._wake_whisper_model = None
@@ -315,6 +383,53 @@ class VoiceService:
 
         # Activation Chime (Futuristic two-tone sound)
         self._chime = self._create_chime()
+
+    def subscribe_events(self) -> queue.Queue:
+        q = queue.Queue(maxsize=64)
+        with self._event_lock:
+            self._event_subscribers.append(q)
+        return q
+
+    def unsubscribe_events(self, q: queue.Queue) -> None:
+        with self._event_lock:
+            if q in self._event_subscribers:
+                self._event_subscribers.remove(q)
+
+    def _emit_event(self, event_type: str, payload: Optional[dict] = None) -> None:
+        evt = {
+            "type": event_type,
+            "state": self.state,
+            "canonical_state": canonical_voice_state(self.state),
+            "turn_id": self.turn_id,
+            "session_active": self.session_active,
+            "timestamp": time.time(),
+        }
+        if payload:
+            evt.update(payload)
+        with self._event_lock:
+            subs = list(self._event_subscribers)
+        for q in subs:
+            try:
+                q.put_nowait(evt)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(evt)
+                except Exception:
+                    pass
+
+    def _set_state(self, new_state: str, detail: str = "") -> None:
+        prev = self.state
+        self.state = new_state
+        if prev != new_state:
+            self._emit_event("voice_state", {"detail": detail, "prev_state": prev})
+
+    def _next_turn_id(self) -> int:
+        if callable(self.turn_id_fn):
+            self.turn_counter = self.turn_id_fn()
+        else:
+            self.turn_counter += 1
+        return self.turn_counter
 
     def _init_wake_word_model(self):
         # 1. Initialize openWakeWord ONNX engine (instantaneous ~50ms detection)
@@ -413,23 +528,98 @@ class VoiceService:
                 self._log_turn(self.current_turn, "CANCELLED", f"reason={reason}")
                 self.current_turn.cancel(reason)
         self.tts_engine.stop()
+        self.barge_in_audio = None
+        self.last_transcript = ""
+        self.last_reply = ""
+        self.partial_reply = ""
+        self.current_spoken_sentence = ""
         self._drain_queue()
 
-    def stop_speaking(self):
-        """Interrupts current spoken response immediately and safely resumes listening."""
+    def stop_speaking(self, resume_listening: Optional[bool] = None):
+        """Interrupts current spoken response immediately and transitions to LISTENING (only on explicit resume) or IDLE."""
         print("[VoiceService] Stop speaking requested.")
         self.tts_engine.stop()
         with self._turn_lock:
             if self.current_turn and self.current_turn.state == "SPEAKING":
                 self._log_turn(self.current_turn, "STOP_SPEAKING")
         self._refractory_drain(duration=0.3)
-        if self.state in (VoiceState.SPEAKING, VoiceState.INTERRUPTED):
-            if self.session_active and self.enabled:
-                self.state = VoiceState.LISTENING_FOR_COMMAND
+        should_listen = self.auto_listen_after_response if resume_listening is None else bool(resume_listening)
+        if self.state in (VoiceState.SPEAKING, VoiceState.INTERRUPTED, VoiceState.INTERRUPT_VALIDATION):
+            if should_listen and self.session_active and self.enabled:
+                self._set_state(VoiceState.LISTENING_FOR_COMMAND, "Resumed listening")
             elif self.enabled:
-                self.state = VoiceState.WAKE_WORD_LISTENING
+                self.session_active = False
+                self._set_state(VoiceState.WAKE_WORD_LISTENING, "Returned to IDLE")
             else:
-                self.state = VoiceState.DISABLED
+                self._set_state(VoiceState.DISABLED)
+
+    def validate_and_trigger_interrupt(
+        self,
+        candidate_audio: np.ndarray,
+        sample_rate: int = 16000,
+        cancel_turn_ref: Optional[VoiceTurn] = None,
+        require_language_id: bool = True,
+        echo_check_fn=None,
+    ) -> dict:
+        """
+        Multi-stage barge-in validation (Part 2B & 2C):
+        SPEAKING -> INTERRUPT_VALIDATION -> (if rejected: back to SPEAKING) or (if valid: INTERRUPTED -> LISTENING).
+        """
+        prev_state = self.state
+        self._set_state(VoiceState.INTERRUPT_VALIDATION, "Validating speaker & language for interruption")
+        eval_res = self.pipeline.evaluate_audio(
+            candidate_audio,
+            sample_rate=sample_rate,
+            require_language_id=require_language_id,
+            run_stage5_transcribe=False,
+        )
+
+        # Reject echo of Mark's own speech if transcript is known
+        if eval_res.accepted and eval_res.transcript and callable(echo_check_fn):
+            try:
+                if echo_check_fn(eval_res.transcript):
+                    eval_res.accepted = False
+                    eval_res.rejected_stage = "echo"
+                    eval_res.reason = "Rejected assistant speech acoustic echo"
+            except Exception:
+                pass
+
+        if not eval_res.accepted:
+            self.last_rejected_interrupt = {
+                "timestamp": time.time(),
+                "rejected_stage": eval_res.rejected_stage,
+                "reason": eval_res.reason,
+            }
+            print(f"[VoiceService] Interruption REJECTED ({eval_res.rejected_stage}): {eval_res.reason}")
+            self._emit_event("interrupt_rejected", self.last_rejected_interrupt)
+            # Do not cancel TTS or current turn; keep SPEAKING seamlessly
+            if prev_state == VoiceState.SPEAKING or (self.tts_engine and self.tts_engine.is_speaking()):
+                self._set_state(VoiceState.SPEAKING, eval_res.reason)
+            else:
+                self._set_state(prev_state)
+            return {"accepted": False, "rejected_stage": eval_res.rejected_stage, "reason": eval_res.reason}
+
+        print(f"[VoiceService] Valid enrolled-user English interruption accepted (transcript='{eval_res.transcript}'). Halting playback.")
+        self._set_state(VoiceState.INTERRUPTED, "Valid user interruption accepted")
+        if cancel_turn_ref is not None and not cancel_turn_ref.is_cancelled():
+            cancel_turn_ref.cancel("barge_in")
+        else:
+            self.cancel_active_turn("barge_in")
+        self.tts_engine.stop()
+        try:
+            sd.stop()
+        except Exception:
+            pass
+        self.session_active = True
+        self.session_last_activity = time.time()
+        self.barge_in_audio = candidate_audio
+        self._emit_event("interrupt_accepted", {"transcript": eval_res.transcript})
+        return {
+            "accepted": True,
+            "transcript": eval_res.transcript,
+            "speaker": eval_res.speaker.__dict__ if eval_res.speaker else None,
+            "language": eval_res.language.__dict__ if eval_res.language else None,
+        }
 
     def end_session(self, speak_goodbye: bool = True):
         """Ends the active conversation session and returns to standby wake-word listening."""
@@ -537,29 +727,43 @@ class VoiceService:
         self.heartbeat()
         turn_status = "IDLE"
         turn_metrics = None
+        turn_cancelled = False
         with self._turn_lock:
             if self.current_turn:
                 turn_status = self.current_turn.state
+                turn_cancelled = self.current_turn.is_cancelled()
                 turn_metrics = self.current_turn.metrics.summary()
 
-        # Authoritative state truth-check: if audio playback ended, state cannot remain SPEAKING
+        # Authoritative state truth-check: if audio playback ended, SPEAKING -> IDLE (never auto-LISTENING unless opted in)
         effective_state = self.state
         if effective_state == VoiceState.SPEAKING and not self.tts_engine.is_speaking():
-            effective_state = VoiceState.LISTENING_FOR_COMMAND if (self.session_active and self.enabled) else VoiceState.WAKE_WORD_LISTENING
-            self.state = effective_state
+            if self.auto_listen_after_response and self.session_active and self.enabled:
+                effective_state = VoiceState.LISTENING_FOR_COMMAND
+            elif self.enabled:
+                self.session_active = False
+                effective_state = VoiceState.WAKE_WORD_LISTENING
+            else:
+                effective_state = VoiceState.DISABLED
+            self._set_state(effective_state)
 
         return {
             "state": self.state,
+            "canonical_state": canonical_voice_state(self.state),
             "hands_free": self.enabled,
             "session_active": self.session_active,
+            "auto_listen_after_response": self.auto_listen_after_response,
             "session_id": self.session_id,
             "turn_id": self.turn_id,
+            "playback_id": self.tts_engine.get_active_playback_id() if hasattr(self.tts_engine, "get_active_playback_id") else None,
             "turn_status": turn_status,
-            "last_transcript": self.last_transcript,
-            "last_reply": self.last_reply,
-            "last_artifact": getattr(self, "last_artifact", None),
-            "partial_reply": getattr(self, "partial_reply", self.last_reply),
+            "turn_cancelled": turn_cancelled,
+            "last_transcript": self.last_transcript if not turn_cancelled else "",
+            "last_reply": self.last_reply if not turn_cancelled else "",
+            "last_artifact": getattr(self, "last_artifact", None) if not turn_cancelled else None,
+            "partial_reply": getattr(self, "partial_reply", self.last_reply) if not turn_cancelled else "",
             "current_spoken_sentence": getattr(self, "current_spoken_sentence", ""),
+            "speaker_profile": self.pipeline.profile_store.get_summary(),
+            "last_rejected_interrupt": self.last_rejected_interrupt,
             "metrics": turn_metrics,
             "error": self.error_message,
         }
@@ -583,21 +787,20 @@ class VoiceService:
         finally:
             self._refractory_drain(duration=0.5)
 
-    def _activate_session_and_greet(self, gen: int):
-        """Transitions to GREETING, plays activation chime, speaks greeting, and enters LISTENING_FOR_COMMAND."""
+    def _activate_session_and_greet(self, gen: int, prompt_verbally: bool = True):
+        """Transitions to active listening. Plays activation chime and enters LISTENING_FOR_COMMAND immediately."""
         self.session_active = True
         self.session_last_activity = time.time()
-        self.state = VoiceState.GREETING
-        self._play_activation_chime()
-        time.sleep(0.18)
+        threading.Thread(target=self._play_activation_chime, daemon=True).start()
         if not self.enabled or self._worker_generation != gen or self._stop_event.is_set():
             return
-        if self.greeting_text:
+        if prompt_verbally and self.greeting_text:
+            self.state = VoiceState.GREETING
             self._speak_text(self.greeting_text, emotion_style="warm_friendly")
         if self.enabled and self.session_active and self._worker_generation == gen:
             self.state = VoiceState.LISTENING_FOR_COMMAND
             self.session_last_activity = time.time()
-            print("[VoiceService] Greeting finished. Now LISTENING FOR COMMAND.")
+            print("[VoiceService] Activation chime played. Now LISTENING FOR COMMAND.")
 
     def _transcribe(self, audio, beam_size=2):
         if not self.transcribe_fn:
@@ -653,6 +856,7 @@ class VoiceService:
         last_interim_check_time = 0.0
 
         while not self._stop_event.is_set() and self.enabled and self._worker_generation == gen:
+          try:
             # Client Lease Check: If no client has contacted in lease timeout, pause listening
             if time.time() - self._last_client_heartbeat > self.client_lease_timeout:
                 time.sleep(0.2)
@@ -663,7 +867,7 @@ class VoiceService:
                 continue
 
             # 1. STANDBY: Listen for "Hey Mark" / "Hey Jarvis"
-            if self.state == VoiceState.WAKE_WORD_LISTENING:
+            if self.state in (VoiceState.WAKE_WORD_LISTENING, VoiceState.IDLE, VoiceState.STANDBY):
                 try:
                     chunk = self._audio_queue.get(timeout=0.08)
                 except queue.Empty:
@@ -720,6 +924,14 @@ class VoiceService:
                         self._activate_session_and_greet(gen)
                     continue
 
+                # Echo suppression: during TTS playback through speakers, suppress standby acoustic wake spotting
+                is_tts_playing = bool(self.tts_engine and getattr(self.tts_engine, "is_speaking", False))
+                if is_tts_playing and not self.headphones_mode:
+                    wake_pre_roll.clear()
+                    wake_chunks.clear()
+                    wake_speech_started = False
+                    continue
+
                 # Streaming acoustic spotter for "Hey Mark" / "Hi Mark"
                 if not wake_speech_started:
                     noise_floor = 0.96 * noise_floor + 0.04 * rms
@@ -769,11 +981,19 @@ class VoiceService:
                         total_audio = np.concatenate(wake_chunks) if wake_chunks else np.array([], dtype=np.float32)
 
                         if len(total_audio) >= int(self.sample_rate * 0.35):
-                            # Slice first 1.2s if interim to spot the wake phrase immediately
+                            # Stage 1 & Stage 2 gate before invoking Whisper wake spotter:
+                            # Reject stationary fan noise, pure-tone rings, and ambient non-speech without invoking Whisper.
                             eval_audio = total_audio[:int(self.sample_rate * 1.2)] if is_interim else total_audio
-                            detected, extra_command = self._check_wake_word_utterance(eval_audio, gen)
+                            vad_res = self.pipeline.vad.analyze(eval_audio, self.sample_rate, noise_floor_rms=noise_floor)
+                            detected, extra_command = False, ""
+                            if vad_res.is_speech:
+                                denoised = self.pipeline.suppressor.suppress(eval_audio, self.sample_rate).audio
+                                spk_ok = self.pipeline.profile_store.verify(denoised, self.sample_rate)
+                                if spk_ok.accepted:
+                                    detected, extra_command = self._check_wake_word_utterance(denoised, gen)
 
                             if detected and self._worker_generation == gen and not self._stop_event.is_set():
+                                self._set_state(VoiceState.WAKE_WORD_DETECTED, "Wake word confirmed")
                                 print(f"[VoiceService] Wake word 'Hey Mark' detected! (interim={is_interim}, command: '{extra_command}')")
                                 wake_pre_roll.clear()
                                 oww_pcm_buffer = np.array([], dtype=np.int16)
@@ -787,11 +1007,11 @@ class VoiceService:
                                 wake_silence_start_time = None
                                 wake_speech_start_time = None
 
-                                if extra_command and len(extra_command.strip()) > 3:
+                                if extra_command and len(extra_command.strip().split()) >= 2:
                                     print(f"[VoiceService] Inline command detected: '{extra_command}'")
                                     threading.Thread(target=self._play_activation_chime, daemon=True).start()
-                                    self.turn_counter += 1
-                                    turn = VoiceTurn(self.session_id, self.turn_counter)
+                                    turn_id = self._next_turn_id()
+                                    turn = VoiceTurn(self.session_id, turn_id)
                                     turn.transcript = extra_command
                                     now = time.time()
                                     turn.metrics.t_speech_start = wake_speech_start_time or (now - speech_dur)
@@ -818,7 +1038,7 @@ class VoiceService:
                             wake_chunks.clear()
 
             # 2. ACTIVE SESSION: Listen for commands
-            elif self.state == VoiceState.LISTENING_FOR_COMMAND:
+            elif self.state in (VoiceState.LISTENING_FOR_COMMAND, VoiceState.LISTENING):
                 wake_speech_started = False
                 wake_chunks = []
                 wake_pre_roll = []
@@ -826,6 +1046,14 @@ class VoiceService:
 
             else:
                 time.sleep(0.04)
+          except Exception as worker_exc:
+            print(f"[VoiceService] Recoverable worker error (gen={gen}): {worker_exc}")
+            self._set_state(VoiceState.ERROR_RECOVERY, f"Recovering from worker error: {worker_exc}")
+            self.session_active = False
+            self._drain_queue()
+            time.sleep(0.25)
+            if self.enabled and not self._stop_event.is_set():
+                self._set_state(VoiceState.WAKE_WORD_LISTENING, "Recovered to IDLE")
 
         print(f"[VoiceService] Worker loop ended (gen={gen}).")
 
@@ -836,6 +1064,7 @@ class VoiceService:
         if isinstance(audio, np.ndarray) and audio.dtype != np.float32:
             audio = audio.astype(np.float32)
 
+        oww_hit = False
         # 1. Custom openWakeWord if available
         if self._oww_model:
             try:
@@ -844,17 +1073,19 @@ class VoiceService:
                     self._oww_model.predict(pcm[i:i + 1280])
                     for name, score in self._oww_model.prediction_buffer.items():
                         if score and score[-1] >= 0.45:
-                            return True, ""
+                            oww_hit = True
+                            break
+                    if oww_hit:
+                        break
             except Exception:
                 pass
 
         # 2. High-speed acoustic wake-word spotting
         transcript = self._wake_transcribe(audio)
         if not transcript or self._worker_generation != gen:
-            return False, ""
+            return oww_hit, ""
 
         clean = re.sub(r"[^\w\s]", "", transcript.lower()).strip()
-        print(f"[VoiceService] Standby speech recognized: '{transcript}'")
 
         # Check for explicit session exit commands first (e.g. "goodbye mark" should never activate)
         for pattern in EXIT_PATTERNS:
@@ -864,8 +1095,13 @@ class VoiceService:
 
         wake_match = WAKE_WORD_PATTERN.search(clean)
         if wake_match:
+            print(f"[VoiceService] Standby wake match confirmed: '{transcript}'")
             parts = clean[wake_match.end():].strip()
             return True, parts
+
+        if oww_hit:
+            print(f"[VoiceService] Standby wake confirmed via openWakeWord acoustic model")
+            return True, clean
 
         return False, ""
 
@@ -886,8 +1122,8 @@ class VoiceService:
             speech_started = True
             turn_start_time = time.time()
             self.session_last_activity = time.time()
-            self.turn_counter += 1
-            turn = VoiceTurn(self.session_id, self.turn_counter)
+            turn_id = self._next_turn_id()
+            turn = VoiceTurn(self.session_id, turn_id)
             turn.state = "CAPTURING"
             turn.metrics.t_speech_start = time.time()
             self.turn_id = turn.turn_id
@@ -967,8 +1203,8 @@ class VoiceService:
             turn = self.current_turn
 
         if not turn:
-            self.turn_counter += 1
-            turn = VoiceTurn(self.session_id, self.turn_counter)
+            turn_id = self._next_turn_id()
+            turn = VoiceTurn(self.session_id, turn_id)
             with self._turn_lock:
                 self.current_turn = turn
 
@@ -987,7 +1223,37 @@ class VoiceService:
             return
 
         self._log_turn(turn, "TRANSCRIBE_START")
-        transcript = self._transcribe(audio_data, beam_size=1).strip()
+        # Stage 1-4 verification gate before invoking Stage 5 Whisper on active mic captures
+        gate_active = (
+            self.pipeline.profile_store.is_enrolled
+            or self.pipeline.language_id.lid_fn is not None
+            or self.pipeline.language_id.whisper_model_provider is not None
+        )
+        transcript = ""
+        if gate_active and float(np.max(np.abs(audio_data))) > 1e-4:
+            eval_res = self.pipeline.evaluate_audio(
+                audio_data,
+                sample_rate=self.sample_rate,
+                require_language_id=(
+                    self.pipeline.language_id.lid_fn is not None
+                    or self.pipeline.language_id.whisper_model_provider is not None
+                ),
+                run_stage5_transcribe=True,
+            )
+            if not eval_res.accepted:
+                print(f"[VoiceService] Active command rejected ({eval_res.rejected_stage}): {eval_res.reason}")
+                turn.cancel(f"rejected_{eval_res.rejected_stage}")
+                self.session_active = False
+                self._set_state(VoiceState.WAKE_WORD_LISTENING, "Rejected non-user or non-English audio; returned to IDLE")
+                return
+            transcript = eval_res.transcript.strip()
+        if not transcript:
+            clean_audio = (
+                self.pipeline.suppressor.suppress(audio_data, self.sample_rate).audio
+                if (len(audio_data) >= 512 and float(np.max(np.abs(audio_data))) > 1e-4)
+                else audio_data
+            )
+            transcript = self._transcribe(clean_audio, beam_size=1).strip()
         turn.metrics.t_transcribe_end = time.time()
         self._log_turn(turn, "TRANSCRIBE_COMPLETE", f"chars={len(transcript)}")
 
@@ -996,9 +1262,11 @@ class VoiceService:
             return
 
         clean_transcript = re.sub(r"[^\w\s]", "", transcript.lower()).strip()
-        if len(clean_transcript) < 2:
-            print(f"[VoiceService] Empty or noise transcript ('{transcript}'). Discarded.")
-            turn.cancel("empty_transcript")
+        words = clean_transcript.split()
+        wake_phrases = ["hey mark", "hi mark", "hello mark", "ok mark", "okay mark", "hey marc", "mark", "marc", "hey jarvis", "jarvis"]
+        if len(words) < 2 or clean_transcript in wake_phrases:
+            print(f"[VoiceService] Empty, wake-only, or under-2-word transcript ('{transcript}'). Discarded.")
+            turn.cancel("insufficient_words")
             self.state = VoiceState.LISTENING_FOR_COMMAND
             return
 
@@ -1188,31 +1456,44 @@ class VoiceService:
 
         self._log_turn(turn, "THINKING_COMPLETE", f"reply_chars={len(full_reply)}")
 
-        # Active Barge-In and Interruption Supervisor Loop
+        # Active Barge-In and Multi-Stage Interruption Validation Loop (Part 2B & 2C)
         barge_in_chunks = []
         barge_in_consecutive = 0
-        barge_in_thresh = max(0.025, self.energy_threshold * 2.5)
+        speaking_start_time = time.time()
+        barge_in_thresh = max(self.voice_config.barge_in_rms_threshold, self.energy_threshold * 3.0)
+        debounce_sec = self.voice_config.barge_in_debounce_sec
 
         while tts_thread.is_alive() and not turn.is_cancelled() and not self._stop_event.is_set():
             try:
                 chunk = self._audio_queue.get(timeout=0.04)
                 flat = chunk.flatten()
-                rms = np.sqrt(np.mean(flat ** 2))
+                rms = float(np.sqrt(np.mean(flat ** 2)))
+                speaking_elapsed = time.time() - speaking_start_time
                 if self.tts_engine.is_speaking():
+                    if speaking_elapsed < debounce_sec:
+                        barge_in_consecutive = 0
+                        continue
                     if rms > barge_in_thresh:
                         barge_in_consecutive += 1
                         barge_in_chunks.append(flat)
-                        if barge_in_consecutive >= 3:
-                            print(f"[VoiceService] Barge-in detected (rms={rms:.4f})! Halting speech playback.")
-                            self.state = VoiceState.INTERRUPTED
-                            turn.cancel("barge_in")
-                            self.tts_engine.stop()
-                            try:
-                                sd.stop()
-                            except Exception:
-                                pass
-                            self.barge_in_audio = np.concatenate(barge_in_chunks) if barge_in_chunks else None
-                            break
+                        # Accumulate ~0.55s of candidate audio (min ~7 chunks @ 1024 samples) before validating
+                        total_samples = sum(len(c) for c in barge_in_chunks)
+                        if barge_in_consecutive >= 4 and total_samples >= int(self.sample_rate * 0.55):
+                            candidate = np.concatenate(barge_in_chunks)
+                            has_lid_backend = (
+                                self.pipeline.language_id.lid_fn is not None
+                                or self.pipeline.language_id.whisper_model_provider is not None
+                            )
+                            val_res = self.validate_and_trigger_interrupt(
+                                candidate,
+                                sample_rate=self.sample_rate,
+                                cancel_turn_ref=turn,
+                                require_language_id=has_lid_backend,
+                            )
+                            if val_res.get("accepted"):
+                                break
+                            barge_in_chunks.clear()
+                            barge_in_consecutive = 0
                     else:
                         barge_in_consecutive = max(0, barge_in_consecutive - 1)
                         if len(barge_in_chunks) > 4:
@@ -1229,7 +1510,11 @@ class VoiceService:
 
         if turn.is_cancelled() or not self.enabled or self._worker_generation != gen:
             self._log_turn(turn, "DISCARDED_AFTER_SPEAKING")
-            self.state = VoiceState.LISTENING_FOR_COMMAND if (self.enabled and self.session_active) else VoiceState.WAKE_WORD_LISTENING
+            if turn.metrics.cancel_reason == "barge_in" and self.enabled and self.session_active:
+                self._set_state(VoiceState.LISTENING_FOR_COMMAND, "Capturing interruption command")
+            elif self.enabled:
+                self.session_active = False
+                self._set_state(VoiceState.WAKE_WORD_LISTENING, "Returned to IDLE")
             return
 
         turn.state = "COMPLETE"
@@ -1242,7 +1527,7 @@ class VoiceService:
             except Exception as exc:
                 print(f"[VoiceService] Commit history warning: {exc}")
 
-        # Quick Refractory Drain: Eliminate speaker echo before reopening mic
+        # Quick Refractory Drain: Eliminate speaker echo before returning to IDLE
         self._refractory_drain(duration=0.2)
         turn.metrics.t_relisten_active = time.time()
 
@@ -1257,11 +1542,14 @@ class VoiceService:
 
         self.current_spoken_sentence = ""
         self.session_last_activity = time.time()
-        if self.enabled and self.session_active and self._worker_generation == gen:
-            self.state = VoiceState.LISTENING_FOR_COMMAND
+        if self.enabled and self.auto_listen_after_response and self.session_active and self._worker_generation == gen:
+            self._set_state(VoiceState.LISTENING_FOR_COMMAND, "Follow-up listening active")
             print("[VoiceService] Turn complete. Ready for next command (Session ACTIVE).")
         elif self.enabled and self._worker_generation == gen:
-            self.state = VoiceState.WAKE_WORD_LISTENING
-            print("[VoiceService] Session ended. In WAKE WORD LISTENING standby.")
+            # Part 1 #5, Part 2D & Part 3: Completed response always returns SPEAKING -> IDLE (waiting for "Hey Mark")
+            self.session_active = False
+            self._set_state(VoiceState.WAKE_WORD_LISTENING, "Response complete; returned to IDLE standby")
+            self._emit_event("response_complete", {"turn_id": turn.turn_id})
+            print("[VoiceService] Response complete. Returned to IDLE (awaiting 'Hey Mark').")
         else:
-            self.state = VoiceState.DISABLED
+            self._set_state(VoiceState.DISABLED)

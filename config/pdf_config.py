@@ -44,5 +44,5 @@ ALLOWED_ORIGINS = [
 ]
 
 # LLM Staged Generation
-OLLAMA_NUM_CTX = int(os.environ.get("MARK_OLLAMA_NUM_CTX", "4096"))
+OLLAMA_NUM_CTX = int(os.environ.get("MARK_OLLAMA_NUM_CTX", "16384"))
 DISABLE_THINKING = os.environ.get("MARK_DISABLE_THINKING", "1").lower() in ("1", "true", "yes")

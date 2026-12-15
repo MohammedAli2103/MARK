@@ -26,7 +26,7 @@ class MockTTS:
         self.active = False
         self.stop_called = False
 
-    def speak(self, text, voice=None, job_id=None, cancel_token=None, on_finish_callback=None):
+    def speak(self, text, voice=None, job_id=None, cancel_token=None, on_finish_callback=None, **kwargs):
         if cancel_token and cancel_token.is_set():
             return False
         self.active = True
@@ -85,6 +85,7 @@ class TestMarkIncidentRegression(unittest.TestCase):
         turn = VoiceTurn("s_test_2", 1)
         turn.transcript = "hello"
         vs._process_command(turn, vs._worker_generation)
+        time.sleep(0.1)
 
         self.assertEqual(len(mock_tts.spoken_jobs), 1)
         job_id, spoken_text = mock_tts.spoken_jobs[0]
@@ -107,6 +108,7 @@ class TestMarkIncidentRegression(unittest.TestCase):
         turn = VoiceTurn("s_test_3", 1)
         turn.transcript = "capital of france"
         vs._process_command(turn, vs._worker_generation)
+        time.sleep(0.1)
 
         # Verified match between public telemetry and spoken job
         self.assertEqual(vs.last_reply, raw_response)

@@ -495,7 +495,10 @@ def validate_and_normalize_document(raw_doc: Dict[str, Any]) -> DocumentModel:
             if len(code_text) > MAX_BLOCK_TEXT_LENGTH * 2:
                 code_text = code_text[:MAX_BLOCK_TEXT_LENGTH * 2]
             lang = normalize_text(b_data.get("language", "")) or "text"
-            normalized_blocks.append(BlockModel(type="code", data={"code": code_text, "language": lang[:30]}))
+            code_dict = {"code": code_text, "language": lang[:30]}
+            if "verification" in b_data and isinstance(b_data["verification"], dict):
+                code_dict["verification"] = b_data["verification"]
+            normalized_blocks.append(BlockModel(type="code", data=code_dict))
 
         elif b_type == "quote":
             text = normalize_text(b_data.get("text", ""))
