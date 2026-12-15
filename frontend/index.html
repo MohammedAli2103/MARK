@@ -39,6 +39,11 @@
       <button class="toggle" id="hf" type="button" aria-pressed="true" title="Toggle Hands-Free Wake Word Mode">
         <span class="sw"></span>HANDS-FREE
       </button>
+      <button class="ghost" id="opBriefingBtn" type="button" title="Open Mark 2.0 Daily Briefing">BRIEFING</button>
+      <button class="ghost" id="opHubBtn" type="button" title="Open Mark 2.0 Operator Hub (Tasks, Alerts, Controls)">
+        OPERATOR <span id="opHubBadge" class="op-badge" hidden>0</span>
+      </button>
+      <button class="ghost op-estop-hdr" id="opEmergencyStopBtn" type="button" title="Emergency Stop all automation">E-STOP</button>
       <button class="ghost" id="clear" type="button" title="Clear conversation history">CLEAR LOG</button>
     </div>
   </header>
@@ -539,6 +544,49 @@
     </div>
   </section>
 
+  <!-- Mark 2.0 Operator Slide-Over Drawer -->
+  <aside id="operatorDrawer" class="op-drawer" aria-label="Mark 2.0 Operator Hub" hidden>
+    <div class="op-drawer-head">
+      <strong>MARK 2.0 // PERSONAL OPERATOR HUB</strong>
+      <button type="button" id="opCloseBtn" class="ghost">CLOSE</button>
+    </div>
+    <nav class="op-tabs" aria-label="Operator sections">
+      <button type="button" class="op-tab-btn active" data-tab="tasks">Tasks & Deadlines</button>
+      <button type="button" class="op-tab-btn" data-tab="briefing">Daily Briefing</button>
+      <button type="button" class="op-tab-btn" data-tab="alerts">Alerts & Approvals</button>
+      <button type="button" class="op-tab-btn" data-tab="control">Control & Audit</button>
+    </nav>
+    <div class="op-drawer-body">
+      <section id="opPanelTasks">
+        <div id="opTasksSummary" class="op-summary"></div>
+        <form id="opAddTaskForm" class="op-form">
+          <input id="opTaskTitle" type="text" placeholder="New task or responsibility…" required>
+          <input id="opTaskDeadline" type="text" placeholder="Deadline (e.g. Friday, tomorrow)">
+          <select id="opTaskPriority">
+            <option value="high">High</option>
+            <option value="medium" selected>Medium</option>
+            <option value="critical">Critical</option>
+            <option value="low">Low</option>
+          </select>
+          <button type="submit" class="op-btn">Add Task</button>
+        </form>
+        <div id="opTasksList"></div>
+      </section>
+      <section id="opPanelBriefing" hidden>
+        <div id="opBriefingBody" class="op-briefing"></div>
+      </section>
+      <section id="opPanelAlerts" hidden>
+        <h4>Pending Confirmations</h4>
+        <div id="opApprovalsList"></div>
+        <h4>Notifications</h4>
+        <div id="opNotificationsList"></div>
+      </section>
+      <section id="opPanelControl" hidden>
+        <div id="opControlBody"></div>
+      </section>
+    </div>
+  </aside>
+
   <!-- Syntax Highlighting Engine -->
   <script src="/vendor/highlight.min.js"></script>
   <script>
@@ -570,5 +618,6 @@
   </script>
   <script src="/app.js"></script>
   <script src="/workspace.js"></script>
+  <script src="/operator.js"></script>
 </body>
 </html>

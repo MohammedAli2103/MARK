@@ -123,6 +123,8 @@ from backend.stability import (
 )
 from backend.stability.runtime_manager import build_user_facing_error
 from backend.workspace import handle_workspace_api
+from backend.api.operator_router import handle_operator_api
+from backend.operator.engine import operator_engine
 import re
 
 def _is_request_authorized(handler: BaseHTTPRequestHandler) -> bool:
@@ -177,7 +179,7 @@ WHISPER_DEVICE, WHISPER_COMPUTE_TYPE = _detect_whisper_device()
 _whisper_model = None
 _whisper_lock = threading.Lock()
 
-_conversation_history = []
+_conversation_history = conversation_manager.get_raw_history()
 _conversation_lock = threading.Lock()
 _llm_cancel_event = threading.Event()
 
@@ -874,11 +876,28 @@ def extract_requested_count(prompt: str, default: int = 4) -> int:
 
 def voice_chat_handler(message: str, stream_callback=None) -> str:
     """
-    Routes voice command requests through the deterministic PDF detector.
-    If a PDF request is detected, generates the document, sets voice_service.last_artifact,
-    coordinates with generation_state, and returns a short confirmation spoken response
-    rather than reading content aloud.
+    Routes voice command requests through Mark 2.0 Operator Engine and PDF detector.
     """
+    try:
+        op_dec = operator_engine.classify_and_plan(message)
+        if op_dec.is_operator_intent:
+            if op_dec.clarification_needed:
+                reply = op_dec.clarification_question
+            elif op_dec.direct_reply:
+                reply = op_dec.direct_reply
+            elif op_dec.steps:
+                res = operator_engine.execute_steps(message, op_dec.steps, intent=op_dec.intent)
+                reply = res.get("reply", "Done.")
+            else:
+                reply = ""
+            if reply:
+                commit_conversation_turn(message, reply)
+                if stream_callback:
+                    stream_callback(reply)
+                return reply
+    except Exception as op_exc:
+        print(f"[Mark] Voice operator notice: {op_exc}")
+
     pdf_intent, intent_params = detect_pdf_intent(message)
     if pdf_intent in (CREATE_NEW_DOCUMENT, REVISE_EXISTING_DOCUMENT):
         if generation_state.is_generating:
@@ -1031,6 +1050,8 @@ class MarkHandler(BaseHTTPRequestHandler):
         from urllib.parse import parse_qs, urlparse
         if handle_workspace_api(self, "GET", _is_request_authorized):
             return
+        if handle_operator_api(self, "GET", _is_request_authorized):
+            return
         parsed_url = urlparse(self.path)
         clean_path = parsed_url.path
 
@@ -1048,6 +1069,9 @@ class MarkHandler(BaseHTTPRequestHandler):
             content_type = "text/javascript; charset=utf-8"
         elif clean_path == "/workspace.js":
             path = FRONTEND / "workspace.js"
+            content_type = "text/javascript; charset=utf-8"
+        elif clean_path == "/operator.js":
+            path = FRONTEND / "operator.js"
             content_type = "text/javascript; charset=utf-8"
         elif clean_path in ("/vendor/marked.min.js", "/marked.min.js"):
             path = FRONTEND / "vendor" / "marked.min.js"
@@ -1567,15 +1591,21 @@ class MarkHandler(BaseHTTPRequestHandler):
     def do_PUT(self):
         if handle_workspace_api(self, "PUT", _is_request_authorized):
             return
+        if handle_operator_api(self, "PUT", _is_request_authorized):
+            return
         self.respond(404, {"error": "Not found"})
 
     def do_DELETE(self):
         if handle_workspace_api(self, "DELETE", _is_request_authorized):
             return
+        if handle_operator_api(self, "DELETE", _is_request_authorized):
+            return
         self.respond(404, {"error": "Not found"})
 
     def do_POST(self):
         if handle_workspace_api(self, "POST", _is_request_authorized):
+            return
+        if handle_operator_api(self, "POST", _is_request_authorized):
             return
         if self.path == "/api/upload":
             if not _is_request_authorized(self):
@@ -1978,6 +2008,87 @@ class MarkHandler(BaseHTTPRequestHandler):
 
             attached_docs, doc_warnings = process_attached_files(file_ids) if file_ids else ([], [])
             effective_message = inject_document_context(message, attached_docs) if attached_docs else message
+
+            workspace_dir_raw = payload.get("workspace_dir")
+            has_workspace_ctx = isinstance(workspace_dir_raw, str) and bool(workspace_dir_raw.strip())
+            if not attached_docs and not has_workspace_ctx:
+                op_dec = operator_engine.classify_and_plan(message)
+                if op_dec.is_operator_intent:
+                    op_turn_id = get_next_turn_id()
+                    op_resp_id = f"resp_{op_turn_id}_{int(time.time()*1000)}"
+                    if stream_req:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                        self.send_header("Cache-Control", "no-cache")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+
+                        def send_op_sse(data_obj):
+                            if isinstance(data_obj, dict):
+                                data_obj.setdefault("turn_id", op_turn_id)
+                                data_obj.setdefault("response_id", op_resp_id)
+                            line = f"data: {json.dumps(data_obj)}\n\n".encode("utf-8")
+                            try:
+                                self.wfile.write(line)
+                                self.wfile.flush()
+                            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, ConnectionError):
+                                pass
+
+                        def on_op_prog(st, msg_txt):
+                            send_op_sse({"type": "task_progress", "stage": st, "message": msg_txt})
+
+                        op_meta = {"intent": op_dec.intent}
+                        if op_dec.clarification_needed:
+                            op_reply = op_dec.clarification_question
+                            op_meta["status"] = "clarification_needed"
+                        elif op_dec.direct_reply:
+                            op_reply = op_dec.direct_reply
+                            op_meta["status"] = "completed"
+                        else:
+                            op_res = operator_engine.execute_steps(
+                                message, op_dec.steps, intent=op_dec.intent, progress_callback=on_op_prog
+                            )
+                            op_reply = op_res.get("reply", "")
+                            op_meta.update({k: v for k, v in op_res.items() if k != "reply"})
+
+                        commit_conversation_turn(message, op_reply)
+                        from backend.emotion import detect_emotion_style
+                        send_op_sse({"token": op_reply})
+                        send_op_sse({
+                            "done": True,
+                            "reply": op_reply,
+                            "model": MODEL,
+                            "verification": [],
+                            "emotion_style": detect_emotion_style(message, op_reply),
+                            "operator": op_meta,
+                            "delivery_status": "DELIVERED",
+                        })
+                        return
+                    else:
+                        op_meta = {"intent": op_dec.intent}
+                        if op_dec.clarification_needed:
+                            op_reply = op_dec.clarification_question
+                            op_meta["status"] = "clarification_needed"
+                        elif op_dec.direct_reply:
+                            op_reply = op_dec.direct_reply
+                            op_meta["status"] = "completed"
+                        else:
+                            op_res = operator_engine.execute_steps(message, op_dec.steps, intent=op_dec.intent)
+                            op_reply = op_res.get("reply", "")
+                            op_meta.update({k: v for k, v in op_res.items() if k != "reply"})
+                        commit_conversation_turn(message, op_reply)
+                        from backend.emotion import detect_emotion_style
+                        self.respond(200, {
+                            "reply": op_reply,
+                            "model": MODEL,
+                            "verification": [],
+                            "emotion_style": detect_emotion_style(message, op_reply),
+                            "turn_id": op_turn_id,
+                            "response_id": op_resp_id,
+                            "operator": op_meta,
+                            "delivery_status": "DELIVERED",
+                        })
+                        return
 
             # Deterministic PDF intent detection (create or revise)
             pdf_intent, intent_params = detect_pdf_intent(message)
@@ -2720,6 +2831,15 @@ if __name__ == "__main__":
     storage.cleanup_stale_jobs()
     upload_manager.cleanup_stale(max_age_seconds=0)
 
+    # Mark 2.0: Register operator tools, recover unfinished runs, and start background scheduler
+    operator_engine.ensure_tools_registered()
+    operator_engine.resume_unfinished_runs()
+    try:
+        from backend.scheduler.worker import background_scheduler
+        background_scheduler.start()
+    except Exception as sched_exc:
+        print(f"[Mark] Scheduler startup notice: {sched_exc}")
+
     # Automatically start Hands-Free wake-word service on startup
     voice_service.start()
 
@@ -2737,6 +2857,11 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("\nShutting down Mark...")
     finally:
+        try:
+            from backend.scheduler.worker import background_scheduler
+            background_scheduler.stop()
+        except Exception:
+            pass
         voice_service.stop()
         upload_manager.cleanup_all()
         server.server_close()

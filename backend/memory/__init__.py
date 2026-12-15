@@ -15,12 +15,21 @@ from backend.memory.project_memory import (
     project_memory,
     ProjectCheckpoint,
 )
+from backend.memory.personal_memory import (
+    PersonalMemoryManager,
+    MemoryItem,
+    personal_memory,
+)
 
 __all__ = [
     "ConversationHistoryManager",
+    "ConversationTurn",
     "conversation_manager",
     "estimate_tokens",
     "ProjectMemoryStore",
     "project_memory",
     "ProjectCheckpoint",
+    "PersonalMemoryManager",
+    "MemoryItem",
+    "personal_memory",
 ]

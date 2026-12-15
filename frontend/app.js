@@ -2909,6 +2909,21 @@
     if (ok) {
       setState('idle');
       if (els.pipeLlmText) els.pipeLlmText.textContent = Backend.model.toUpperCase();
+      if (els.youStream && els.youStream.children.length === 0) {
+        fetch('/api/history').then(r => r.ok ? r.json() : null).then(hist => {
+          const turns = (hist && Array.isArray(hist.turns)) ? hist.turns : [];
+          let tIdx = 0;
+          for (let i = 0; i < turns.length; i++) {
+            const t = turns[i];
+            if (t.role === 'user') {
+              tIdx++;
+              appendUserTurn(`restored_${tIdx}`, t.content, 'RESTORED');
+            } else if (t.role === 'assistant') {
+              appendAssistantTurn(`restored_${tIdx || i}`, t.content, 'RESTORED');
+            }
+          }
+        }).catch(() => {});
+      }
       Backend.getStatus().then(status => {
         if (status && status.is_generating) {
           console.log('[Mark] Active background generation detected. Re-attaching to stream...');

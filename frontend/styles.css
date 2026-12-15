@@ -2330,3 +2330,140 @@ body[data-state="permission"] .mer {
 }
 
 
+
+/* ───────── Mark 2.0 Operator Hub Drawer ───────── */
+.op-badge {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--cyan);
+  color: #040810;
+  font: 700 10px var(--mono);
+}
+.op-estop-hdr.active {
+  background: rgba(240, 97, 109, 0.35);
+  border-color: #ff4d4f;
+  color: #fff;
+}
+.op-drawer {
+  position: fixed;
+  top: 56px;
+  right: 16px;
+  bottom: 16px;
+  width: min(480px, 92vw);
+  background: rgba(6, 14, 24, 0.96);
+  border: 1px solid rgba(95, 212, 244, 0.35);
+  border-radius: 8px;
+  z-index: 9000;
+  display: flex;
+  flex-direction: column;
+  box-shadow: 0 12px 42px rgba(0, 0, 0, 0.65);
+  backdrop-filter: blur(12px);
+}
+.op-drawer[hidden] { display: none !important; }
+.op-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid rgba(95, 212, 244, 0.2);
+  font: 600 12px var(--mono);
+  color: var(--cyan);
+}
+.op-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 8px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  flex-wrap: wrap;
+}
+.op-tab-btn {
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: var(--ink-dim);
+  padding: 6px 10px;
+  border-radius: 4px;
+  font: 500 11px var(--mono);
+  cursor: pointer;
+}
+.op-tab-btn.active {
+  background: rgba(95, 212, 244, 0.16);
+  border-color: var(--cyan);
+  color: #fff;
+}
+.op-drawer-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.op-summary {
+  font: 500 12px var(--mono);
+  color: var(--cyan);
+  margin-bottom: 10px;
+}
+.op-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.op-form input, .op-form select {
+  background: rgba(12, 24, 38, 0.9);
+  border: 1px solid rgba(95, 212, 244, 0.28);
+  color: #fff;
+  padding: 7px 10px;
+  border-radius: 4px;
+  font: 400 13px var(--sans);
+}
+.op-card {
+  background: rgba(12, 24, 40, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-left: 3px solid var(--cyan);
+  border-radius: 5px;
+  padding: 10px 12px;
+  margin-bottom: 8px;
+}
+.op-card.op-prio-critical, .op-card.op-prio-high { border-left-color: #f5b942; }
+.op-card.op-unread { border-color: rgba(95, 212, 244, 0.5); }
+.op-card-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: #fff;
+}
+.op-pill {
+  font: 600 9px var(--mono);
+  padding: 2px 6px;
+  border-radius: 3px;
+  background: rgba(95, 212, 244, 0.14);
+  color: var(--cyan);
+}
+.op-meta {
+  font: 400 11px var(--mono);
+  color: var(--ink-dim);
+  margin-top: 4px;
+}
+.op-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+.op-btn {
+  background: rgba(95, 212, 244, 0.15);
+  border: 1px solid rgba(95, 212, 244, 0.45);
+  color: #fff;
+  padding: 5px 10px;
+  border-radius: 4px;
+  font: 500 11px var(--mono);
+  cursor: pointer;
+}
+.op-btn:hover { background: rgba(95, 212, 244, 0.28); }
+.op-muted { font-size: 12px; color: var(--ink-dim); }
+.op-briefing { font-size: 13px; line-height: 1.5; color: #e2e8f0; }
+.op-briefing h2, .op-briefing h3 { color: var(--cyan); margin: 10px 0 6px; }

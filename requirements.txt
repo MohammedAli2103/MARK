@@ -91,3 +91,16 @@ weasyprint==70.0
 webencodings==0.6.1
 xlsxwriter==3.3.1
 zopfli==0.4.3
+
+# Mark 2.0 Operator Dependencies
+apscheduler==3.11.3
+google-api-python-client==2.204.1
+google-auth==2.63.6
+google-auth-oauthlib==1.5.0
+openai==3.69.1
+openpyxl==3.1.5
+playwright==1.66.0
+pyautogui==0.9.54
+python-docx==1.2.0
+pywinauto==0.6.9
+uiautomation==2.0.29
