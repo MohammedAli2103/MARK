@@ -10,3 +10,22 @@ data/*
 !data/artifacts/
 data/artifacts/*
 !data/artifacts/README.md
+temp_uploads/
+.env
+data/quality_memory/*.json
+!data/quality_memory/.keep
+Documents/
+.vscode/
+
+# Local run outputs and diagnostics
+baseline_results.json
+benchmark_comparison.csv
+benchmark_comparison.json
+benchmark_performance_results.json
+benchmark_quality_50_results.json
+diagnostic_*.json
+memory_learning_validation_results.json
+msie_regression_correction_comparison.json
+regression_test_results.json
+streaming_ux_validation_results.json
+upgraded_results.json

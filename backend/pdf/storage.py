@@ -95,6 +95,11 @@ class ArtifactRecord:
     source_json_file: str = ""
     pdf_file: str = ""
 
+    @property
+    def file_path(self) -> str:
+        """Returns verified absolute filesystem path to PDF."""
+        return str((ARTIFACTS_DIR / f"{self.artifact_id}.pdf").resolve())
+
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
@@ -171,20 +176,35 @@ class ArtifactStorage:
             raise ValueError(f"Invalid artifact ID format: {artifact_id}. Must be UUID4.")
 
         clean_name = sanitize_download_filename(display_name)
-        record = ArtifactRecord(
-            artifact_id=artifact_id,
-            kind="pdf",
-            display_name=clean_name,
-            version=version,
-            parent_artifact_id=parent_artifact_id,
-            status="generating",
-            created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            pdf_file=f"{artifact_id}.pdf",
-            source_json_file=f"{artifact_id}.json",
-        )
-
         with self._lock:
             reg = self._read_registry()
+
+            # Ensure unique display filename for new documents to prevent overwriting existing documents
+            if parent_artifact_id is None:
+                existing_names = {
+                    rec.get("display_name", "")
+                    for rec_id, rec in reg.items()
+                    if rec_id != artifact_id and rec.get("status") in ("generating", "ready")
+                }
+                if clean_name in existing_names:
+                    stem = clean_name[:-4] if clean_name.lower().endswith(".pdf") else clean_name
+                    counter = 1
+                    while f"{stem}_{counter}.pdf" in existing_names:
+                        counter += 1
+                    clean_name = f"{stem}_{counter}.pdf"
+
+            record = ArtifactRecord(
+                artifact_id=artifact_id,
+                kind="pdf",
+                display_name=clean_name,
+                version=version,
+                parent_artifact_id=parent_artifact_id,
+                status="generating",
+                created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                pdf_file=f"{artifact_id}.pdf",
+                source_json_file=f"{artifact_id}.json",
+            )
+
             reg[artifact_id] = record.to_dict()
             self._write_registry(reg)
 
@@ -307,6 +327,22 @@ class ArtifactStorage:
         records = [ArtifactRecord(**data) for data in reg.values()]
         records.sort(key=lambda r: r.created_at, reverse=True)
         return records[:limit]
+
+    def discard_job(self, artifact_id: str):
+        """
+        Discards an aborted or cancelled generating artifact completely.
+        Cleans up registry entry and any associated temporary files.
+        """
+        with self._lock:
+            reg = self._read_registry()
+            if artifact_id in reg:
+                del reg[artifact_id]
+                self._write_registry(reg)
+            for tmp in self.root_dir.glob(f"{artifact_id}*.tmp"):
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
 
     def cleanup_stale_jobs(self, max_stale_seconds: float = 300.0):
         """

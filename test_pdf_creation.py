@@ -35,8 +35,11 @@ from backend.pdf.schema import (
 from backend.pdf.renderer import render, render_in_process, RenderResult
 from backend.pdf.validator import validate_pdf
 from backend.pdf.storage import ArtifactStorage, sanitize_download_filename
+from backend.pdf.quality_inspector import QualityInspectionError
 from backend.pdf.generator import (
     detect_pdf_intent,
+    CREATE_NEW_DOCUMENT,
+    REVISE_EXISTING_DOCUMENT,
     extract_and_parse_json,
     strip_bracketed_labels,
     placeholder_guard,
@@ -988,6 +991,738 @@ class TestPDFCreation(unittest.TestCase):
         self.assertIn("fearless concurrency", outline_prompt)
         self.assertIn("USER REFERENCE CONTEXT", outline_prompt)
         self.assertNotIn("Prior.pdf", outline_prompt)
+
+    # 30. Explicit Document Intent Separation and Routing
+    def test_30_intent_separation_and_routing(self):
+        """
+        Verify explicit separation between CREATE_NEW_DOCUMENT and REVISE_EXISTING_DOCUMENT
+        across all test cases specified in the requirements.
+        """
+        # Required test cases
+        table_cases = [
+            ("Create a PDF about OS", CREATE_NEW_DOCUMENT),
+            ("Generate a C++ cheat sheet", CREATE_NEW_DOCUMENT),
+            ("Revise my previous PDF", REVISE_EXISTING_DOCUMENT),
+            ("Update the existing OS report", REVISE_EXISTING_DOCUMENT),
+            ("Create another PDF with the same topic", CREATE_NEW_DOCUMENT),
+            ("Edit page 3 of my previous report", REVISE_EXISTING_DOCUMENT),
+        ]
+        for prompt, expected_intent in table_cases:
+            intent, params = detect_pdf_intent(prompt)
+            self.assertEqual(
+                intent,
+                expected_intent,
+                f"Failed intent routing for prompt: '{prompt}'. Expected '{expected_intent}', got '{intent}'",
+            )
+            if expected_intent == CREATE_NEW_DOCUMENT:
+                self.assertIn("brief", params)
+            else:
+                self.assertIn("instruction", params)
+
+        # Additional explicit creation phrases
+        creation_phrases = [
+            "Create a PDF",
+            "Generate a document",
+            "Write a technical report",
+            "Prepare a cheat sheet",
+            "Build a study guide",
+            "Draft a technical report",
+            "Produce notes on chemistry",
+            "Compile a cheat sheet for algorithms",
+        ]
+        for phrase in creation_phrases:
+            intent, _ = detect_pdf_intent(phrase)
+            self.assertEqual(intent, CREATE_NEW_DOCUMENT, f"Phrase '{phrase}' must be classified as CREATE_NEW_DOCUMENT")
+
+    # 31. Document Discovery Does Not Run For New Document Creation
+    def test_31_no_discovery_on_creation(self):
+        """
+        Verify that existing document discovery (storage.list_artifacts) is NEVER executed
+        for new document creation requests.
+        """
+        with patch.object(self.storage, "list_artifacts", wraps=self.storage.list_artifacts) as spy_list:
+            intent, _ = detect_pdf_intent("Create a PDF about OS")
+            self.assertEqual(intent, CREATE_NEW_DOCUMENT)
+            # Intent classification must never query stored documents
+            spy_list.assert_not_called()
+
+            # Execute creation workflow with mocked ollama
+            mock_outline = {
+                "title": "Operating Systems Architecture",
+                "subtitle": "Kernels and Process Management",
+                "template": "report",
+                "cover": True,
+                "toc": False,
+                "sections": [{"title": "Kernel Overview", "brief": "Monolithic vs microkernels"}],
+            }
+            mock_blocks = {
+                "blocks": [
+                    {"type": "heading", "data": {"level": 2, "text": "Kernel Overview"}},
+                    {"type": "paragraph", "data": {"text": "Operating system kernels manage hardware access."}},
+                ]
+            }
+            with patch("backend.pdf.generator.call_ollama_structured", side_effect=[mock_outline, mock_blocks]):
+                rec, summary = generate_pdf_from_prompt("Create a PDF about OS")
+
+            self.assertEqual(rec.status, "ready")
+            # Existing document discovery must NOT have been called during creation
+            spy_list.assert_not_called()
+
+    # 32. Creation Prompts With Revision-Like Keywords Never Misclassify
+    def test_32_creation_with_revision_keywords(self):
+        """
+        Verify creation prompts containing words like 'table', 'section', 'change',
+        or 'updates' are not hijacked into the revision workflow.
+        """
+        test_prompts = [
+            "Create a PDF and include a table of comparisons",
+            "Generate a document and add a section on memory management",
+            "Write a technical report on climate change",
+            "Prepare a cheat sheet for software updates and patches",
+            "Create a PDF on organizational change management",
+            "Write a report and insert a comparison table",
+        ]
+        for prompt in test_prompts:
+            intent, _ = detect_pdf_intent(prompt)
+            self.assertEqual(
+                intent,
+                CREATE_NEW_DOCUMENT,
+                f"Prompt '{prompt}' with content keyword falsely routed to '{intent}' instead of CREATE_NEW_DOCUMENT",
+            )
+
+    # 33. Targeted Document Resolution and Ambiguity Clarification
+    def test_33_targeted_document_resolution_and_ambiguity(self):
+        """
+        Verify that revision workflow successfully identifies specific target documents
+        by title keywords (e.g. 'OS report'), and asks for clarification only when ambiguous.
+        """
+        id_os = "aaaaaaaa-1111-4111-8111-111111111111"
+        id_resume = "bbbbbbbb-2222-4222-8222-222222222222"
+        dummy_pdf = b"%PDF-1.4 dummy content"
+        doc_os = DocumentModel(
+            schema_version="1.0",
+            meta=MetaModel(title="OS Report", author="Mark"),
+            page=PageModel(),
+            cover=CoverModel(enabled=False),
+            header_footer=HeaderFooterModel(header_template="OS Report"),
+            style=StyleModel(),
+            blocks=[BlockModel(type="paragraph", data={"text": "Original OS concepts."})],
+        )
+        doc_resume = DocumentModel(
+            schema_version="1.0",
+            meta=MetaModel(title="Software Engineer Resume", author="Mark"),
+            page=PageModel(),
+            cover=CoverModel(enabled=False),
+            header_footer=HeaderFooterModel(header_template="Resume"),
+            style=StyleModel(),
+            blocks=[BlockModel(type="paragraph", data={"text": "Original resume."})],
+        )
+
+        self.storage.register_generating(id_os, "OS Report.pdf")
+        self.storage.commit_ready_artifact(id_os, dummy_pdf, doc_os, page_count=1)
+        self.storage.register_generating(id_resume, "Software Engineer Resume.pdf")
+        self.storage.commit_ready_artifact(id_resume, dummy_pdf, doc_resume, page_count=1)
+
+        # 1. Targeted revision request: "Update the existing OS report" -> Identifies OS Report.pdf
+        with patch("backend.pdf.generator.call_ollama_structured") as mock_ollama:
+            mock_ollama.return_value = {
+                "schema_version": "1.0",
+                "meta": {"title": "OS Report", "author": "Mark"},
+                "blocks": [{"type": "paragraph", "data": {"text": "Updated OS content with virtual memory."}}],
+            }
+            res_targeted = revise_pdf("Update the existing OS report")
+            self.assertEqual(res_targeted["status"], "ready")
+            self.assertEqual(res_targeted["parent_artifact_id"], id_os)
+            self.assertEqual(res_targeted["version"], 2)
+
+        # 2. Ambiguous revision request: "Revise my previous PDF" when multiple exist -> Asks user
+        res_ambig = revise_pdf("Revise my previous PDF")
+        self.assertEqual(res_ambig["status"], "failed")
+        self.assertIn("Which document would you like to revise?", res_ambig["error"])
+
+    # 34. Unique Filenames and Overwrite Prevention
+    def test_34_unique_filename_and_no_overwrite(self):
+        """
+        Verify that new documents receive unique filenames and never overwrite existing
+        documents without explicit permission (e.g. 'Create another PDF with the same topic').
+        """
+        id1 = "11111111-aaaa-4111-8111-aaaaaaaaaaaa"
+        id2 = "22222222-bbbb-4222-8222-bbbbbbbbbbbb"
+        id3 = "33333333-cccc-4333-8333-cccccccccccc"
+
+        # Register first document
+        rec1 = self.storage.register_generating(id1, "Operating Systems.pdf")
+        self.assertEqual(rec1.display_name, "Operating Systems.pdf")
+
+        # Register second document with the same topic (new document, parent_artifact_id=None)
+        rec2 = self.storage.register_generating(id2, "Operating Systems.pdf")
+        self.assertNotEqual(rec2.display_name, rec1.display_name)
+        self.assertEqual(rec2.display_name, "Operating Systems_1.pdf")
+
+        # Register third document with the same topic
+        rec3 = self.storage.register_generating(id3, "Operating Systems.pdf")
+        self.assertEqual(rec3.display_name, "Operating Systems_2.pdf")
+
+        # Revision of first document (parent_artifact_id=id1, version=2) preserves display_name
+        id1_v2 = "44444444-dddd-4444-8444-dddddddddddd"
+        rec1_v2 = self.storage.register_generating(
+            id1_v2, "Operating Systems.pdf", version=2, parent_artifact_id=id1
+        )
+        self.assertEqual(rec1_v2.display_name, "Operating Systems.pdf")
+        self.assertEqual(rec1_v2.version, 2)
+
+    # 35. Unresolved Placeholder Detection and Rejection
+    def test_35_figure_placeholder_rejection(self):
+        """
+        Verify that literal [figure] and template placeholders are detected and rejected
+        across both pre-render block validation and WeasyPrint compilation.
+        """
+        from backend.pdf.quality_inspector import (
+            detect_unresolved_placeholders,
+            validate_content_blocks,
+            QualityInspectionError,
+        )
+        from backend.pdf.weasy_renderer import compile_markdown_to_pdf
+
+        # Test low-level placeholder detector
+        text_with_fig = "The complexity of array access is O([figure]) while insertion takes O([figure])."
+        found = detect_unresolved_placeholders(text_with_fig, is_resume=False)
+        self.assertIn("[figure]", found)
+        self.assertEqual(len(found), 2)
+
+        # Test block quality validator
+        bad_blocks = [
+            {"type": "heading", "data": {"level": 2, "text": "Array Performance"}},
+            {"type": "paragraph", "data": {"text": "Access takes O([figure]) time."}},
+        ]
+        is_valid, errors, _ = validate_content_blocks(
+            bad_blocks,
+            prompt="DSA Notes: Arrays",
+            title="DSA Notes: Arrays",
+            is_resume=False,
+        )
+        self.assertFalse(is_valid)
+        self.assertTrue(any("[figure]" in err for err in errors))
+
+        # Test compile_markdown_to_pdf aborts on [figure]
+        bad_md = (
+            "# Data Structures\n\n"
+            "## Arrays\n\n"
+            "Array lookup complexity is O([figure]).\n"
+        )
+        temp_out = self.test_dir / "bad_fig_test.pdf"
+        with self.assertRaises(QualityInspectionError) as ctx:
+            compile_markdown_to_pdf(
+                markdown_content=bad_md,
+                output_pdf_path=temp_out,
+                doc_type="notes",
+                title="Data Structures",
+                user_prompt="DSA Notes",
+                is_resume=False,
+            )
+        self.assertIn("[figure]", str(ctx.exception))
+
+    # 36. Missing Promised Content Detection and Rejection
+    def test_36_missing_promised_elements_rejection(self):
+        """
+        Verify that when a document promises code/implementations or worked solutions,
+        omission of those elements is caught and rejected.
+        """
+        from backend.pdf.quality_inspector import (
+            detect_missing_promised_elements,
+            validate_content_blocks,
+            QualityInspectionError,
+        )
+        from backend.pdf.weasy_renderer import compile_markdown_to_pdf
+
+        prompt = "DSA Notes: Arrays with C implementations and practice questions"
+
+        # Missing code: blocks only have text, no code
+        blocks_no_code = [
+            {"type": "heading", "data": {"level": 2, "text": "Array Traversal"}},
+            {"type": "paragraph", "data": {"text": "Traversal visits every element from index 0 to N-1."}},
+        ]
+        missing = detect_missing_promised_elements(blocks_no_code, prompt=prompt, title="DSA Notes: Arrays")
+        self.assertTrue(any("code/implementations" in m for m in missing))
+
+        # With real C code block: should pass
+        blocks_with_code = [
+            {"type": "heading", "data": {"level": 2, "text": "Array Traversal"}},
+            {"type": "paragraph", "data": {"text": "Traversal visits every element from index 0 to N-1."}},
+            {
+                "type": "code",
+                "data": {
+                    "language": "c",
+                    "code": "#include <stdio.h>\nvoid traverse(int arr[], int n) {\n    for (int i = 0; i < n; i++) printf(\"%d \", arr[i]);\n}",
+                },
+            },
+        ]
+        missing_after = detect_missing_promised_elements(blocks_with_code, prompt=prompt, title="DSA Notes: Arrays")
+        self.assertEqual(len(missing_after), 0)
+
+        # compile_markdown_to_pdf catches missing promised code in markdown
+        md_without_code = (
+            "# DSA Notes: Arrays\n\n"
+            "## Traversal\n\n"
+            "We can traverse the array using a loop.\n"
+        )
+        temp_out = self.test_dir / "bad_code_promise.pdf"
+        with self.assertRaises(QualityInspectionError) as ctx:
+            compile_markdown_to_pdf(
+                markdown_content=md_without_code,
+                output_pdf_path=temp_out,
+                doc_type="notes",
+                title="DSA Notes: Arrays",
+                user_prompt=prompt,
+                is_resume=False,
+            )
+        self.assertIn("code/implementations", str(ctx.exception))
+
+    # 37. Malformed List Repair and Double-Numbering Stripping
+    def test_37_malformed_list_repair_and_validation(self):
+        """
+        Verify that orphaned table headers emitted as lists are eliminated,
+        and double-numbering (1. 1. Item) in ordered lists is cleanly stripped.
+        """
+        from backend.pdf.quality_inspector import repair_and_validate_list_block
+
+        # Orphaned table header list
+        orphan_list = {
+            "type": "list",
+            "data": {
+                "ordered": False,
+                "items": ["Component", "Mechanism", "Advantage", "Limitation"],
+            },
+        }
+        repaired, warnings = repair_and_validate_list_block(orphan_list)
+        self.assertIsNone(repaired, "Orphaned table header list should be discarded")
+        self.assertTrue(len(warnings) > 0)
+
+        # Double-numbered ordered list items
+        double_numbered_list = {
+            "type": "list",
+            "data": {
+                "ordered": True,
+                "items": [
+                    "1. Initialize low and high pointers",
+                    "2. Calculate mid = low + (high - low) / 2",
+                    "3. Compare target with arr[mid]",
+                ],
+            },
+        }
+        repaired_num, num_warnings = repair_and_validate_list_block(double_numbered_list)
+        self.assertIsNotNone(repaired_num)
+        self.assertEqual(
+            repaired_num["data"]["items"],
+            [
+                "Initialize low and high pointers",
+                "Calculate mid = low + (high - low) / 2",
+                "Compare target with arr[mid]",
+            ],
+        )
+
+    # 38. Non-Resume Number Guard Preservation
+    def test_38_non_resume_number_guard_preservation(self):
+        """
+        Verify that number_guard does NOT replace numbers with [figure] for technical documents,
+        study notes, reports, and cheat sheets.
+        """
+        test_blocks = [
+            {"type": "heading", "data": {"level": 2, "text": "Time Complexities"}},
+            {"type": "paragraph", "data": {"text": "Access is O(1), Search is O(n), and Sort is O(n log n)."}},
+            {"type": "paragraph", "data": {"text": "Question 1: What is the address of A[5] given base 1000 and element size 4 bytes?"}},
+        ]
+        prompt = "Create study notes for CSE 2nd year with 5 practice questions"
+
+        clean_blocks, stripped = number_guard(test_blocks, user_prompt=prompt, is_resume=False)
+        self.assertEqual(len(stripped), 0)
+        p_texts = [b["data"]["text"] for b in clean_blocks if b["type"] == "paragraph"]
+        for p in p_texts:
+            self.assertNotIn("[figure]", p)
+            self.assertIn("O(1)", p_texts[0])
+            self.assertIn("1000", p_texts[1])
+            self.assertIn("4 bytes", p_texts[1])
+
+    # 39. Missing Section Detection and Automatic Repair
+    def test_39_missing_section_detection_and_repair(self):
+        """
+        Verify that verify_document_outline accurately detects missing outline sections,
+        and generate_pdf_from_prompt automatically schedules repair for omitted sections.
+        """
+        from backend.pdf.quality_inspector import (
+            OutlineSection,
+            normalize_outline_sections,
+            verify_document_outline,
+            insert_or_replace_section_in_order,
+        )
+
+        required = [
+            OutlineSection(id="sec_1", title="1. Introduction", clean_title="Introduction", brief="Intro", order=1),
+            OutlineSection(id="sec_2", title="2. Core Architecture", clean_title="Core Architecture", brief="Arch", order=2),
+            OutlineSection(id="sec_3", title="3. Major Operations and Algorithms", clean_title="Major Operations and Algorithms", brief="Ops", order=3),
+            OutlineSection(id="sec_4", title="4. Conclusion", clean_title="Conclusion", brief="Summary", order=4),
+        ]
+
+        # Blocks missing section 3
+        incomplete_blocks = [
+            {"type": "heading", "data": {"level": 2, "text": "1. Introduction", "section_id": "sec_1"}},
+            {"type": "paragraph", "data": {"text": "Introduction to the architecture and foundational concepts.", "section_id": "sec_1"}},
+            {"type": "heading", "data": {"level": 2, "text": "2. Core Architecture", "section_id": "sec_2"}},
+            {"type": "paragraph", "data": {"text": "Detailed description of memory, caches, and storage hierarchy.", "section_id": "sec_2"}},
+            {"type": "heading", "data": {"level": 2, "text": "4. Conclusion", "section_id": "sec_4"}},
+            {"type": "paragraph", "data": {"text": "Summary of findings and operational characteristics.", "section_id": "sec_4"}},
+        ]
+
+        val = verify_document_outline(incomplete_blocks, required)
+        self.assertFalse(val.valid)
+        self.assertEqual(len(val.missing_sections), 1)
+        self.assertEqual(val.missing_sections[0].id, "sec_3")
+        self.assertIn("3. Major Operations and Algorithms", val.errors[0])
+
+        # Test inserting the repaired section in order
+        repaired_sec_3 = [
+            {"type": "heading", "data": {"level": 2, "text": "3. Major Operations and Algorithms", "section_id": "sec_3", "outline_order": 3}},
+            {"type": "paragraph", "data": {"text": "Push, pop, and peek algorithms with constant time guarantees.", "section_id": "sec_3", "outline_order": 3}},
+        ]
+        restored = insert_or_replace_section_in_order(incomplete_blocks, required[2], repaired_sec_3, required)
+        val_restored = verify_document_outline(restored, required)
+        self.assertTrue(val_restored.valid)
+
+        # Confirm section 3 was inserted between section 2 and section 4
+        headings = [b["data"]["text"] for b in restored if b.get("type") == "heading"]
+        self.assertEqual(headings, ["1. Introduction", "2. Core Architecture", "3. Major Operations and Algorithms", "4. Conclusion"])
+
+    # 40. Empty Section Detection and Repair
+    def test_40_empty_section_detection(self):
+        """
+        Verify that sections with a heading but no substantive content (empty body)
+        are flagged as empty sections by verify_document_outline.
+        """
+        from backend.pdf.quality_inspector import OutlineSection, verify_document_outline
+
+        required = [
+            OutlineSection(id="sec_1", title="1. Introduction", clean_title="Introduction", brief="Intro", order=1),
+            OutlineSection(id="sec_2", title="2. Implementation Details", clean_title="Implementation Details", brief="Code", order=2),
+        ]
+
+        # Section 2 has a heading block but 0 body blocks
+        blocks_with_empty_sec = [
+            {"type": "heading", "data": {"level": 2, "text": "1. Introduction", "section_id": "sec_1"}},
+            {"type": "paragraph", "data": {"text": "Introduction text with substantial length and explanation.", "section_id": "sec_1"}},
+            {"type": "heading", "data": {"level": 2, "text": "2. Implementation Details", "section_id": "sec_2"}},
+        ]
+
+        val = verify_document_outline(blocks_with_empty_sec, required)
+        self.assertFalse(val.valid)
+        self.assertEqual(len(val.empty_sections), 1)
+        self.assertEqual(val.empty_sections[0].id, "sec_2")
+        self.assertIn("empty", val.errors[0])
+
+    # 41. Duplicated Section Detection and Deduplication
+    def test_41_duplicated_section_detection_and_deduplication(self):
+        """
+        Verify that duplicated section headings are identified and cleanly deduplicated.
+        """
+        from backend.pdf.quality_inspector import (
+            OutlineSection,
+            verify_document_outline,
+            deduplicate_sections,
+        )
+
+        required = [
+            OutlineSection(id="sec_1", title="1. Introduction", clean_title="Introduction", brief="Intro", order=1),
+            OutlineSection(id="sec_2", title="2. Analysis", clean_title="Analysis", brief="Deep dive", order=2),
+        ]
+
+        duplicated_blocks = [
+            {"type": "heading", "data": {"level": 2, "text": "1. Introduction", "section_id": "sec_1"}},
+            {"type": "paragraph", "data": {"text": "First intro paragraph explaining the problem.", "section_id": "sec_1"}},
+            {"type": "heading", "data": {"level": 2, "text": "1. Introduction", "section_id": "sec_1"}},
+            {"type": "paragraph", "data": {"text": "Accidental duplicate intro paragraph.", "section_id": "sec_1"}},
+            {"type": "heading", "data": {"level": 2, "text": "2. Analysis", "section_id": "sec_2"}},
+            {"type": "paragraph", "data": {"text": "Analysis paragraph with technical details.", "section_id": "sec_2"}},
+        ]
+
+        val = verify_document_outline(duplicated_blocks, required)
+        self.assertFalse(val.valid)
+        self.assertEqual(len(val.duplicated_sections), 1)
+
+        deduped = deduplicate_sections(duplicated_blocks, required)
+        val_clean = verify_document_outline(deduped, required)
+        self.assertTrue(val_clean.valid)
+        h_texts = [b["data"]["text"] for b in deduped if b.get("type") == "heading"]
+        self.assertEqual(h_texts, ["1. Introduction", "2. Analysis"])
+
+    # 42. Unrecoverable Missing Section Fails Clearly
+    def test_42_unrecoverable_missing_section_fails_clearly(self):
+        """
+        Verify Requirement 5: If an outline section is missing and repair fails to generate it,
+        the pipeline fails clearly with QualityInspectionError, marks storage as failed,
+        and never presents the document as ready.
+        """
+        from backend.pdf.quality_inspector import QualityInspectionError
+
+        def mock_broken_ollama(messages, *args, **kwargs):
+            content = messages[-1].get("content", "") if isinstance(messages, list) else str(messages)
+            if "OUTLINE" in content or "Architecture Engine" in str(messages):
+                return {
+                    "title": "Database Internals",
+                    "subtitle": "Storage and Query Execution",
+                    "template": "report",
+                    "cover": False,
+                    "toc": False,
+                    "sections": [
+                        {"title": "Storage Engine", "brief": "B-Tree storage"},
+                        {"title": "Query Optimizer", "brief": "Cost-based optimization"},
+                    ],
+                }
+            # Section 1 succeeds, but Query Optimizer always returns empty blocks
+            if "Storage Engine" in content:
+                return {
+                    "blocks": [
+                        {"type": "heading", "data": {"level": 2, "text": "Storage Engine"}},
+                        {"type": "paragraph", "data": {"text": "The storage engine handles B+Tree indexes and WAL logging efficiently."}},
+                    ]
+                }
+            return {"blocks": []}  # Query Optimizer drops/empty
+
+        with patch("backend.pdf.generator.call_ollama_structured", side_effect=mock_broken_ollama):
+            with self.assertRaises(QualityInspectionError) as ctx:
+                generate_pdf_from_prompt("Technical report on Database Internals")
+
+            self.assertIn("Query Optimizer", str(ctx.exception))
+
+    # 43. Stack Notes Generation With Major Operations Section
+    def test_43_stack_notes_with_major_operations_section(self):
+        """
+        Verify the shared pipeline fix on the Stack notes prompt where '3. Major Operations and Algorithms'
+        was previously omitted or dropped:
+        The pipeline preserves all outline sections, drafts them, verifies them, and marks ready.
+        """
+        prompt = "Data Structures and Algorithms: Stacks"
+
+        def mock_stack_ollama(messages, *args, **kwargs):
+            content = messages[-1].get("content", "") if isinstance(messages, list) else str(messages)
+            if "OUTLINE" in content or "Architecture Engine" in str(messages):
+                return {
+                    "title": "Data Structures and Algorithms: Stacks",
+                    "subtitle": "LIFO Architecture and Implementation",
+                    "template": "notes",
+                    "cover": False,
+                    "toc": False,
+                    "sections": [
+                        {"title": "1. Introduction and Core Concepts", "brief": "Stack definition and LIFO properties"},
+                        {"title": "2. Memory Representation and Implementations", "brief": "Array vs Linked List backing"},
+                        {"title": "3. Major Operations and Algorithms", "brief": "Push, Pop, Peek, and isEmpty"},
+                        {"title": "4. Applications and Use Cases", "brief": "Function call stack and expression evaluation"},
+                        {"title": "5. Practice Questions and Solutions", "brief": "Balanced parentheses and min stack"},
+                    ],
+                }
+            # Simulate initial drafting where Section 3 was missing/empty
+            if "3. Major Operations and Algorithms" in content:
+                # Drafting or repair returns full substantive blocks
+                return {
+                    "blocks": [
+                        {"type": "heading", "data": {"level": 2, "text": "3. Major Operations and Algorithms"}},
+                        {"type": "paragraph", "data": {"text": "Stacks provide push, pop, and peek operations with strictly O(1) time complexity."}},
+                        {"type": "code", "data": {"language": "c", "code": "void push(int val) { stack[++top] = val; }\nint pop() { return stack[top--]; }"}},
+                    ]
+                }
+            sec_name = "Overview"
+            for s in ["1. Introduction", "2. Memory Representation", "4. Applications", "5. Practice Questions"]:
+                if s in content:
+                    sec_name = s
+                    break
+            return {
+                "blocks": [
+                    {"type": "heading", "data": {"level": 2, "text": sec_name}},
+                    {"type": "paragraph", "data": {"text": f"Substantive technical content for {sec_name} covering stack principles and operations."}},
+                ]
+            }
+
+        with patch("backend.pdf.generator.call_ollama_structured", side_effect=mock_stack_ollama):
+            rec, summary = generate_pdf_from_prompt(prompt)
+
+        self.assertEqual(rec.status, "ready")
+        self.assertIn("Stacks", rec.display_name)
+
+        # Inspect source json blocks
+        source_json_path = self.test_dir / rec.source_json_file
+        with open(source_json_path, "r", encoding="utf-8") as f:
+            saved_doc = json.load(f)
+
+        saved_headings = [b["data"]["text"] for b in saved_doc["blocks"] if b.get("type") == "heading"]
+        # Ensure Section 3 'Major Operations and Algorithms' is present!
+        self.assertTrue(
+            any("Major Operations" in h for h in saved_headings),
+            f"Expected 'Major Operations and Algorithms' in headings, found: {saved_headings}",
+        )
+        self.assertEqual(len(saved_headings), 5)
+
+    # 44. Code preservation by type: code blocks and inline code protected from generic rewriting/math
+    def test_44_code_preservation_by_type(self):
+        from backend.pdf.preprocessor import transpile_markdown_to_html
+        md = (
+            "# Linux & Systems Architecture\n"
+            "Here is mathematical prose: $O(n)$ time complexity and inline notation `$VAR_ROOT` and `arr[i]`.\n\n"
+            "```bash\n"
+            "echo \"$1 is $PATH and count is $#\"\n"
+            "```\n\n"
+            "```c\n"
+            "int queue_dequeue(Queue* q) {\n"
+            "    if (q->front == -1) return -1;\n"
+            "    return q->items[q->front++];\n"
+            "}\n"
+            "```\n"
+        )
+        html = transpile_markdown_to_html(md)
+        # Math in prose must be rendered as MathML
+        self.assertIn("math-inline", html)
+        # Bash variable $1 and $PATH must be preserved inside the code block, NOT converted to MathML
+        self.assertIn("$1", html)
+        self.assertIn("$PATH", html)
+        # C code indexing and pointer syntax must be preserved intact
+        self.assertIn("queue_dequeue", html)
+        self.assertIn("-&gt;", html)
+        self.assertIn("front", html)
+        self.assertIn("items", html)
+        # Inline code must preserve exact syntax
+        self.assertIn("<code>$VAR_ROOT</code>", html)
+        self.assertIn("<code>arr[i]</code>", html)
+
+    # 45. Code syntax validation where practical
+    def test_45_code_syntax_validation(self):
+        from backend.pdf.quality_inspector import validate_code_syntax
+
+        # Python valid
+        py_valid = "def fib(n):\n    if n <= 1:\n        return n\n    return fib(n-1) + fib(n-2)\n"
+        res_py = validate_code_syntax(py_valid, "python")
+        self.assertTrue(res_py.valid)
+        self.assertTrue(res_py.runnable_status)
+        self.assertEqual(res_py.toolchain_used, "python3_ast_compiler")
+
+        # Python invalid syntax
+        py_invalid = "def fib(n)\n    return n\n"
+        res_py_inv = validate_code_syntax(py_invalid, "python")
+        self.assertFalse(res_py_inv.valid)
+        self.assertFalse(res_py_inv.runnable_status)
+        self.assertTrue(any("syntax error" in e.lower() for e in res_py_inv.errors))
+
+        # C valid
+        c_valid = (
+            "#include <stdio.h>\n"
+            "typedef struct { int data[10]; int top; } Stack;\n"
+            "int pop(Stack* s) { return s->data[s->top--]; }\n"
+        )
+        res_c = validate_code_syntax(c_valid, "c")
+        self.assertTrue(res_c.valid)
+        self.assertTrue(res_c.runnable_status)
+        self.assertIn("c_structural_syntax", res_c.toolchain_used)
+
+        # C invalid: unbalanced delimiter
+        c_invalid = "int pop(Stack* s) { return s->data[s->top--];\n"
+        res_c_inv = validate_code_syntax(c_invalid, "c")
+        self.assertFalse(res_c_inv.valid)
+        self.assertFalse(res_c_inv.runnable_status)
+        self.assertTrue(any("unclosed delimiter" in e.lower() for e in res_c_inv.errors))
+
+        # JSON valid & invalid
+        res_json = validate_code_syntax('{"name": "Mark", "version": 2}', "json")
+        self.assertTrue(res_json.valid)
+        res_json_inv = validate_code_syntax('{"name": "Mark", unquoted}', "json")
+        self.assertFalse(res_json_inv.valid)
+
+    # 46. Technical consistency: Discipline invariants (FIFO vs LIFO) and complexity table sanity
+    def test_46_technical_consistency_discipline_and_complexity(self):
+        from backend.pdf.quality_inspector import check_technical_consistency
+
+        # Contradiction 1: Queue asserting LIFO
+        bad_queue_blocks = [
+            {"type": "heading", "data": {"level": 2, "text": "Queue Overview"}},
+            {"type": "paragraph", "data": {"text": "A queue operates on the LIFO principle for fast retrieval."}},
+        ]
+        errs = check_technical_consistency(bad_queue_blocks, prompt="Queue data structure", title="Queue Notes")
+        self.assertTrue(any("Queue operates on FIFO" in e for e in errs), f"Contradiction not detected: {errs}")
+
+        # Contradiction 2: Stack asserting FIFO
+        bad_stack_blocks = [
+            {"type": "heading", "data": {"level": 2, "text": "Stack Overview"}},
+            {"type": "paragraph", "data": {"text": "A stack is a linear container that operates on FIFO order."}},
+        ]
+        errs_s = check_technical_consistency(bad_stack_blocks, prompt="Stack data structure", title="Stack Notes")
+        self.assertTrue(any("Stack operates on LIFO" in e for e in errs_s), f"Contradiction not detected: {errs_s}")
+
+        # Contradiction 3: Complexity table saying Queue Enqueue is O(n^2)
+        bad_table_blocks = [
+            {"type": "heading", "data": {"level": 2, "text": "Operations and Complexity"}},
+            {"type": "table", "data": {
+                "headers": ["Operation", "Time Complexity", "Space Complexity"],
+                "rows": [["Enqueue", "O(n^2)", "O(1)"], ["Dequeue", "O(1)", "O(1)"]]
+            }}
+        ]
+        errs_tbl = check_technical_consistency(bad_table_blocks, prompt="Queue data structure", title="Queue Study Notes")
+        self.assertTrue(any("Queue Enqueue is O(1)" in e for e in errs_tbl), f"Contradiction not detected: {errs_tbl}")
+
+    # 47. Deliverables completeness: Promised tables and language implementations
+    def test_47_deliverables_completeness_verification(self):
+        from backend.pdf.quality_inspector import detect_missing_promised_elements
+
+        # Prompt requesting comparison table, but blocks have none
+        blocks_no_table = [
+            {"type": "heading", "data": {"level": 2, "text": "Distributed Consensus"}},
+            {"type": "paragraph", "data": {"text": "Paxos and Raft are popular consensus protocols in distributed systems."}},
+        ]
+        miss_tbl = detect_missing_promised_elements(
+            blocks_no_table,
+            prompt="Create a technical report with a comparison table comparing Paxos and Raft",
+            title="Consensus Protocols",
+        )
+        self.assertTrue(any("table" in m.lower() for m in miss_tbl), f"Missing table not detected: {miss_tbl}")
+
+        # Prompt requesting C code, but blocks only have Python
+        blocks_py_only = [
+            {"type": "heading", "data": {"level": 2, "text": "Implementation"}},
+            {"type": "code", "data": {"language": "python", "code": "def process(): pass"}},
+        ]
+        miss_c = detect_missing_promised_elements(
+            blocks_py_only,
+            prompt="Queue data structures with complete C code implementations",
+            title="Queue Notes",
+        )
+        self.assertTrue(any("C implementations" in m for m in miss_c), f"Missing C code not detected: {miss_c}")
+
+    # 48. Safe recovery and failure reporting: Defective sections trigger repair; unrecoverable fails clearly
+    def test_48_safe_recovery_and_failure_reporting(self):
+        prompt = "Faulty document with unrecoverable defects"
+        mock_outline = {
+            "title": "Unrecoverable Doc",
+            "subtitle": "Test",
+            "template": "report",
+            "sections": [
+                {"title": "Section 1", "brief": "Content 1"},
+                {"title": "Section 2", "brief": "Content 2"},
+            ]
+        }
+        def mock_broken_ollama(messages, *args, **kwargs):
+            content = messages[-1].get("content", "") if isinstance(messages, list) else str(messages)
+            if "OUTLINE" in content or "Architecture Engine" in str(messages):
+                return mock_outline
+            return {
+                "blocks": [
+                    {"type": "heading", "data": {"level": 2, "text": "Section 1"}},
+                    {"type": "code", "data": {"language": "c", "code": "int broken([figure]) {"}},
+                ]
+            }
+
+        with patch("backend.pdf.generator.call_ollama_structured", side_effect=mock_broken_ollama):
+            with self.assertRaises(QualityInspectionError) as ctx:
+                generate_pdf_from_prompt(prompt)
+
+        self.assertTrue(
+            any(w in str(ctx.exception).lower() for w in ("failed", "missing", "incomplete", "defects")),
+            f"Unexpected error message: {ctx.exception}",
+        )
+
 
 
 if __name__ == "__main__":

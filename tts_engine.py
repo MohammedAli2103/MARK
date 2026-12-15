@@ -12,8 +12,19 @@ from pathlib import Path
 import numpy as np
 import sounddevice as sd
 
+try:
+    from backend.engine import strip_code_and_math_for_tts
+except ImportError:
+    strip_code_and_math_for_tts = None
+
+try:
+    from backend.emotion import get_emotion_profile, shape_text_for_emotion
+except ImportError:
+    get_emotion_profile = None
+    shape_text_for_emotion = None
+
 class TTSEngine:
-    def __init__(self, model_dir=None, voice="bm_george", speed=1.0):
+    def __init__(self, model_dir=None, voice="bm_lewis", speed=1.25):
         self.voice = voice
         self.speed = speed
         self._kokoro = None
@@ -21,7 +32,9 @@ class TTSEngine:
         self._is_speaking = False
         self._lock = threading.Lock()
         self._job_counter = 0
+        self._playback_seq = 0
         self._active_job_id = None
+        self._active_playback_id = None
         self._active_cancel_event = None
 
         if model_dir is None:
@@ -100,25 +113,20 @@ class TTSEngine:
         """Strip markdown syntax, code fences, and unwanted formatting for clean, natural speech."""
         if not text:
             return ""
-        # Replace multiline code blocks with natural spoken summary
+        if strip_code_and_math_for_tts:
+            return strip_code_and_math_for_tts(text)
+        # Fallback regex if backend.engine is not loaded
         text = re.sub(r"```[\w-]*\n[\s\S]*?```", " The complete implementation is displayed on your screen. ", text)
         text = re.sub(r"```[\s\S]*?```", " The complete implementation is displayed on your screen. ", text)
-        # Inline code: speak naturally without backticks
         text = re.sub(r"`([^`]+)`", r"\1", text)
-        # Remove markdown bold/italics
         text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
         text = re.sub(r"\*([^*]+)\*", r"\1", text)
         text = re.sub(r"__([^_]+)__", r"\1", text)
         text = re.sub(r"_([^_]+)_", r"\1", text)
-        # Remove markdown links [text](url) -> text
         text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
-        # Remove headers #
         text = re.sub(r"^#{1,6}\s+", "", text, flags=re.MULTILINE)
-        # Remove list dashes/bullets at start of lines
         text = re.sub(r"^\s*[-*+]\s+", "", text, flags=re.MULTILINE)
-        # Remove numbered lists like 1. 
         text = re.sub(r"^\s*\d+\.\s+", "", text, flags=re.MULTILINE)
-        # Collapse extra whitespace
         text = re.sub(r"\s+", " ", text).strip()
         return text
 
@@ -148,7 +156,9 @@ class TTSEngine:
 
     def stop(self):
         """Interrupt and cease current speech playback immediately."""
+        self._playback_seq += 1
         self._active_job_id = None
+        self._active_playback_id = None
         if self._active_cancel_event:
             self._active_cancel_event.set()
         try:
@@ -165,36 +175,71 @@ class TTSEngine:
     def is_speaking(self) -> bool:
         return self._is_speaking
 
-    def synthesize_chunk(self, text: str, voice=None):
+    def get_active_playback_id(self):
+        return self._active_playback_id
+
+    def synthesize_chunk(self, text: str, voice=None, emotion_style=None, speed=None):
         """
         Synthesizes a single chunk or sentence without playing it.
+        Applies emotional text shaping and speed tuning if emotion_style is specified.
         Returns (samples, sample_rate, duration_seconds, clean_text).
         """
         clean = self.clean_text(text)
         if not clean:
             return None, 16000, 0.0, ""
 
+        if emotion_style and shape_text_for_emotion:
+            clean = shape_text_for_emotion(clean, emotion_style)
+
         if not self._kokoro and self.model_path.is_file() and self.voices_path.is_file():
             self._init_kokoro()
+
+        target_speed = speed
+        if target_speed is None:
+            if emotion_style and get_emotion_profile:
+                target_speed = get_emotion_profile(emotion_style).speed
+            else:
+                target_speed = self.speed
 
         if self._kokoro:
             chosen_voice = voice or self.voice
             samples, sr = self._kokoro.create(
                 clean,
                 voice=chosen_voice,
-                speed=self.speed,
+                speed=target_speed,
                 lang=self._get_lang_for_voice(chosen_voice)
             )
             dur = len(samples) / sr
             return samples, sr, dur, clean
         return None, 16000, 0.0, clean
 
+    def synthesize_wav_bytes(self, text: str, voice=None, emotion_style=None, speed=None) -> tuple[bytes, float]:
+        """
+        Synthesizes a sentence or chunk into in-memory standard 16-bit PCM WAV bytes and duration.
+        """
+        samples, sr, dur, clean = self.synthesize_chunk(text, voice=voice, emotion_style=emotion_style, speed=speed)
+        if samples is None or len(samples) == 0:
+            return b"", 0.0
+
+        import io
+        import wave
+        with io.BytesIO() as buf:
+            with wave.open(buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                pcm16 = (samples * 32767.0).clip(-32768, 32767).astype(np.int16)
+                wf.writeframes(pcm16.tobytes())
+            return buf.getvalue(), dur
+
     def speak_stream(
         self,
         sentence_source,
         voice=None,
         job_id=None,
+        playback_id=None,
         cancel_token=None,
+        emotion_style=None,
         on_playback_start=None,
         on_sentence_play=None,
         on_finish_callback=None
@@ -203,12 +248,15 @@ class TTSEngine:
         Streams and speaks incoming sentences concurrently.
         sentence_source can be a queue.Queue or an iterable of strings.
         Playback starts as soon as the first chunk is synthesized while subsequent chunks
-        synthesize in the background.
+        synthesize in the background with calibrated emotional tone and prosodic pauses.
         """
         with self._lock:
             self._job_counter += 1
+            self._playback_seq += 1
             current_job_id = str(job_id) if job_id is not None else f"tts_{self._job_counter}"
+            current_playback_id = str(playback_id) if playback_id is not None else f"pb_{self._playback_seq}"
             self._active_job_id = current_job_id
+            self._active_playback_id = current_playback_id
             job_cancel = threading.Event()
             self._active_cancel_event = job_cancel
 
@@ -218,6 +266,8 @@ class TTSEngine:
                 if cancel_token and cancel_token.is_set():
                     return True
                 if self._active_job_id != current_job_id:
+                    return True
+                if self._active_playback_id != current_playback_id:
                     return True
                 return False
 
@@ -265,7 +315,11 @@ class TTSEngine:
 
                             t_inf_start = time.time()
                             try:
-                                samples, sr, dur, clean_txt = self.synthesize_chunk(clean, voice=chosen_voice)
+                                samples, sr, dur, clean_txt = self.synthesize_chunk(
+                                    clean,
+                                    voice=chosen_voice,
+                                    emotion_style=emotion_style
+                                )
                                 t_inf = time.time() - t_inf_start
                                 if is_cancelled():
                                     break
@@ -303,7 +357,7 @@ class TTSEngine:
                             continue
 
                         gap_ms = (time.time() - prev_chunk_finish) * 1000 if prev_chunk_finish else 0.0
-                        print(f"[TTSEngine] [{current_job_id}] Playing chunk {idx+1}: gap={gap_ms:.1f}ms, infer={t_inf:.2f}s, dur={audio_dur:.2f}s")
+                        print(f"[TTSEngine] [{current_job_id}] Playing chunk {idx+1} ({emotion_style or 'neutral'}): gap={gap_ms:.1f}ms, infer={t_inf:.2f}s, dur={audio_dur:.2f}s")
 
                         if is_cancelled():
                             sd.stop()
@@ -340,9 +394,12 @@ class TTSEngine:
                         prev_chunk_finish = time.time()
                         chunks_played += 1
 
-                        # Natural slight cadence pause between sentences (~25ms)
+                        # Natural slight cadence pause between sentences
                         if not is_cancelled() and not audio_queue.empty():
-                            time.sleep(0.025)
+                            inter_pause = 0.025
+                            if emotion_style and get_emotion_profile:
+                                inter_pause = get_emotion_profile(emotion_style).inter_chunk_pause
+                            time.sleep(inter_pause)
 
                     if is_cancelled():
                         try:
@@ -388,6 +445,8 @@ class TTSEngine:
                 self._is_speaking = False
                 if self._active_job_id == current_job_id:
                     self._active_job_id = None
+                if self._active_playback_id == current_playback_id:
+                    self._active_playback_id = None
                 if on_finish_callback and completed:
                     try:
                         on_finish_callback()
@@ -396,7 +455,7 @@ class TTSEngine:
 
             return completed
 
-    def speak(self, text: str, voice=None, job_id=None, cancel_token=None, on_finish_callback=None) -> bool:
+    def speak(self, text: str, voice=None, job_id=None, playback_id=None, cancel_token=None, emotion_style=None, on_finish_callback=None) -> bool:
         """
         Synthesizes and speaks text out loud using pipelined background pre-synthesis.
         Guarantees strict cancellation check at every stage and immediate audio interruption.
@@ -413,7 +472,9 @@ class TTSEngine:
             iter(chunks),
             voice=voice,
             job_id=job_id,
+            playback_id=playback_id,
             cancel_token=cancel_token,
+            emotion_style=emotion_style,
             on_finish_callback=on_finish_callback
         )
 

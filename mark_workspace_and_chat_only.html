@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MARK — Workspace Concept</title>
+<style>
+:root{--bg:#080e19;--panel:#101b2d;--panel2:#14243a;--line:#29405d;--txt:#e8f1ff;--muted:#91a6c2;--cyan:#57dff2;--violet:#9d8cff;--green:#57d6a1}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 12% 0%,#1a3555,transparent 38%),var(--bg);color:var(--txt);font:14px Segoe UI,Arial,sans-serif}.wrap{max-width:1500px;margin:auto;padding:24px}header{display:flex;justify-content:space-between;align-items:center;margin-bottom:26px}.brand{display:flex;gap:12px;align-items:center}.logo{border:1px solid #43809b;color:var(--cyan);border-radius:12px;padding:9px 14px;font-size:22px;font-weight:900}.brand b{letter-spacing:4px;font-size:18px}.brand small{display:block;color:var(--muted);letter-spacing:2px;font-size:9px}.pill{border:1px solid var(--line);border-radius:20px;padding:7px 12px;color:var(--muted);font-size:11px}h1{font-size:28px;margin:0 0 7px}.intro{color:var(--muted);margin:0 0 22px;max-width:780px}.layout{display:grid;grid-template-columns:300px 1fr;gap:16px}.side,.main{background:#0d1727eF;border:1px solid var(--line);border-radius:16px;padding:17px}.side{position:sticky;top:12px;height:max-content}.eyebrow{color:var(--cyan);font-size:10px;letter-spacing:1.6px;font-weight:700;margin-bottom:10px}.pick{display:block;width:100%;text-align:left;background:#111f33;border:1px solid var(--line);border-radius:10px;padding:12px;margin:8px 0;color:var(--txt);cursor:pointer}.pick.active{border-color:var(--cyan);background:#123047;box-shadow:inset 3px 0 var(--cyan)}.pick b{display:block}.pick small{color:var(--muted)}.divider{height:1px;background:var(--line);margin:17px 0}.range label{display:flex;justify-content:space-between;margin:12px 0 4px;font-size:12px;color:#c7d5e8}.range input{width:100%;accent-color:var(--cyan)}button{font:inherit}.btn{background:#172942;border:1px solid var(--line);border-radius:8px;color:var(--txt);padding:8px 12px;font-size:11px;cursor:pointer}.btn.primary{border-color:#299bb0;background:#123b4b;color:#c7faff}.btn.sel{border-color:#3bb68b;background:#153a32}.top{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px}.top h2{font-size:18px;margin:0}.actions{display:flex;gap:7px}.mock{border:1px solid #2c4565;border-radius:12px;overflow:hidden;background:#070d17}.bar{height:40px;background:#0d192a;border-bottom:1px solid var(--line);display:flex;align-items:center;padding:0 12px;gap:12px}.bar b{letter-spacing:2px}.status{margin-left:auto;color:var(--green);font-size:9px;letter-spacing:1px}.panes{display:grid;grid-template-columns:175px minmax(230px,1fr) 275px;min-height:400px}.explorer{padding:13px 10px;border-right:1px solid var(--line);font-size:10px;color:#aebfd7}.cap{color:#7894b5;font-size:9px;letter-spacing:1.5px;margin-bottom:12px}.tree{line-height:2.2}.tree b{color:#e5efff}.tree .active{color:var(--cyan);background:#142c45}.editor{display:flex;flex-direction:column;min-width:0}.tabs{height:34px;border-bottom:1px solid var(--line);padding:9px 12px;font-size:10px;color:#a9bdd8}.tabs b{color:white;margin-right:15px}.code{padding:14px 18px;font:11px/1.95 Consolas,monospace;color:#c1d4ee;white-space:pre;overflow:hidden}.kw{color:#c79cff}.fn{color:#64dced}.str{color:#b7df9a}.comment{color:#728ba8}.terminal{margin-top:auto;border-top:1px solid var(--line);background:#080f1b;padding:10px 14px;font:10px/1.8 Consolas,monospace;color:#a9c5e1;min-height:112px}.terminal b{color:var(--cyan);font-family:Segoe UI}.green{color:var(--green)}.agent{border-left:1px solid var(--line);padding:13px;background:#0b1524}.agenttitle{font-weight:700;font-size:12px;margin-bottom:12px}.orb{display:inline-block;width:14px;height:14px;border-radius:50%;background:radial-gradient(circle at 30% 25%,white,var(--cyan),#4853bd);vertical-align:middle;margin-right:7px;box-shadow:0 0 12px #57dff277}.task{padding:10px;background:#13253c;border:1px solid #2d4667;border-radius:8px;font-size:11px;margin-bottom:12px}.muted{color:var(--muted)}.steps{border-left:1px solid #3a5676;margin-left:6px;padding-left:14px}.step{position:relative;margin:11px 0;font-size:10px;color:#c3d2e7}.step:before{content:"";position:absolute;left:-19px;top:3px;width:8px;height:8px;border:2px solid #0b1524;border-radius:50%;background:#435b78}.step.done:before{background:var(--green)}.step.live:before{background:var(--cyan);box-shadow:0 0 8px var(--cyan)}.step small{display:block;color:#8299b6;margin-top:2px}.progress{height:5px;background:#263a56;border-radius:8px;margin-top:13px}.progress i{display:block;width:64%;height:100%;background:linear-gradient(90deg,var(--cyan),var(--violet));border-radius:8px}.activity{margin-top:12px;border:1px solid var(--line);border-radius:8px;padding:9px;font-size:10px;color:#b9cce5}.activity span{float:right;color:var(--green)}.below{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:14px}.card{background:#111e31;border:1px solid var(--line);border-radius:10px;padding:13px}.card h3{font-size:12px;margin:0 0 7px}.card p{font-size:11px;color:var(--muted);margin:0}.badges{display:flex;gap:6px;flex-wrap:wrap;margin-top:9px}.badge{font-size:9px;border:1px solid #38516f;border-radius:20px;padding:4px 7px;color:#c0d2e8}.compare{margin-top:17px}.compare h3{font-size:14px}.table{display:grid;grid-template-columns:1.2fr repeat(3,1fr);gap:1px;background:var(--line);border:1px solid var(--line);border-radius:8px;overflow:hidden}.cell{background:#111d30;padding:9px;font-size:10px;color:#c2d1e5}.cell.head{color:var(--cyan);font-weight:700}.recommend{display:none;margin-top:14px;padding:13px;background:#102b2b;border:1px solid #327b6a;border-radius:9px;justify-content:space-between;gap:10px;align-items:center}.recommend small{display:block;color:#a8c9c5;margin-top:3px}.foot{color:var(--muted);font-size:10px;margin-top:13px}@media(max-width:950px){.layout{grid-template-columns:1fr}.side{position:static}.panes{grid-template-columns:140px 1fr}.agent{grid-column:1/-1;border-left:0;border-top:1px solid var(--line)}.steps{display:grid;grid-template-columns:1fr 1fr}}@media(max-width:620px){.wrap{padding:12px}.panes{grid-template-columns:1fr}.explorer{display:none}.below{grid-template-columns:1fr}.table{grid-template-columns:1fr 1fr}}
+
+.chatbox{margin-top:17px;border:1px solid #2c4969;border-radius:13px;overflow:hidden;background:#0b1626}
+.chathead{padding:13px 15px;background:#101f34;border-bottom:1px solid #29405d;display:flex;justify-content:space-between;align-items:center;gap:10px}
+.chathead strong{font-size:13px}.chathead small{display:block;color:#8fa6c4;font-size:10px;margin:2px 0 0 22px}
+.chatorb{display:inline-block;width:13px;height:13px;border-radius:50%;vertical-align:middle;margin-right:8px;background:radial-gradient(circle at 30% 25%,white,#57dff2 45%,#4a54ba);box-shadow:0 0 12px #57dff277}
+.chatmode{font-size:9px;letter-spacing:1px;color:#7fe4c1;border:1px solid #285b54;border-radius:20px;padding:5px 8px}
+.chatmessages{padding:13px 15px;min-height:116px;max-height:240px;overflow:auto;display:flex;flex-direction:column;gap:9px}
+.msg{max-width:88%;padding:10px 12px;border-radius:10px;font-size:11px;line-height:1.55}
+.msg p{margin:4px 0 0}.msg b{font-size:9px;letter-spacing:1px;color:#66dff0}
+.markmsg{align-self:flex-start;background:#14253b;border:1px solid #2c4563}
+.usermsg{align-self:flex-end;background:#173849;border:1px solid #28758a}.usermsg b{color:#b3eaff}
+.chatcomposer{margin:0 12px 10px;border:1px solid #34516f;border-radius:10px;background:#0d1b2d;padding:9px}
+.chatcomposer:focus-within{border-color:#57dff2;box-shadow:0 0 0 2px #57dff21c}
+.chatcomposer textarea{width:100%;resize:vertical;min-height:45px;max-height:130px;border:0;outline:0;background:transparent;color:#e8f1ff;font:12px/1.5 Segoe UI,Arial,sans-serif}
+.chatcomposer textarea::placeholder{color:#7189a7}
+.composerfoot{display:flex;justify-content:space-between;align-items:center;gap:8px;color:#8299b5;font-size:9px}
+.sendbtn{background:#124254;border:1px solid #2b9eb4;color:#c7faff;border-radius:8px;padding:8px 12px;font-size:10px;cursor:pointer}
+.sendbtn:hover{background:#18566a}.chatnote{font-size:9px;color:#8096b2;margin:0;padding:0 15px 12px}
+@media(max-width:620px){.chathead{align-items:flex-start}.chatmode{font-size:8px}.msg{max-width:96%}.composerfoot{align-items:flex-end}}
+
+</style>
+<style>
+body{background:#080e19;color:#e8f1ff;margin:0;font-family:Segoe UI,Arial,sans-serif}
+.prototype-header{height:50px;background:#0d192a;border-bottom:1px solid #29405d;display:flex;align-items:center;padding:0 16px;gap:20px}
+.prototype-header strong{letter-spacing:3px;font-size:17px}
+.prototype-header .mode{color:#57dff2}
+.prototype-header .connection{margin-left:auto;color:#57d6a1;font-size:10px;letter-spacing:1px}
+.workspace-wrap{padding:0 0 14px}
+.mock{border-radius:0;border-left:0;border-right:0}
+.panes{min-height:520px}
+.chatbox{margin:14px 14px 0}
+@media(max-width:950px){.panes{min-height:420px}}
+</style></head><body>
+<header class="prototype-header"><strong>MARK</strong><span>Chat</span><span class="mode">Workspace</span><span class="connection">● CONNECTED / QWEN 3.5:4B</span></header>
+<main class="workspace-wrap">
+<div class="mock"><div class="bar"><b>MARK</b><span class="muted">Chat</span><span style="color:var(--cyan)">Workspace</span><span class="status">● CONNECTED / QWEN 3.5:4B</span></div>
+<div class="panes"><div class="explorer"><div class="cap">PROJECT EXPLORER</div><div class="tree"><b>▾ ◫ mark-auth-app</b><br>　▾ src<br>　　▾ components<br>　　 <span class="active">◇ LoginForm.tsx</span><br>　　 ◇ RegisterForm.tsx<br>　　 ◇ AuthLayout.tsx<br>　　▸ hooks<br>　　▸ services<br>　▸ public<br>◇ package.json<br>◇ vite.config.ts<br>◇ README.md</div></div>
+<div class="editor"><div class="tabs"><b>◇ LoginForm.tsx</b> RegisterForm.tsx　 AuthLayout.tsx</div><div class="code"><span class="kw">import</span> { useState } <span class="kw">from</span> <span class="str">'react'</span>;
+<span class="kw">import</span> { Eye, EyeOff } <span class="kw">from</span> <span class="str">'lucide-react'</span>;
+
+<span class="kw">type</span> LoginProps = {
+  onSubmit: (email: <span class="fn">string</span>, password: <span class="fn">string</span>) =&gt; Promise&lt;<span class="kw">void</span>&gt;;
+};
+
+<span class="kw">export default function</span> <span class="fn">LoginForm</span>({ onSubmit }: LoginProps) {
+  <span class="kw">const</span> [email, setEmail] = useState(<span class="str">''</span>);
+  <span class="kw">const</span> [password, setPassword] = useState(<span class="str">''</span>);
+  <span class="comment">// Mark is implementing accessible form states…</span>
+  <span class="kw">return</span> (
+    &lt;form onSubmit={handleSubmit}&gt;
+      &lt;Input label=<span class="str">"Email"</span> value={email} /&gt;
+      &lt;PasswordInput value={password} /&gt;
+      &lt;Button type=<span class="str">"submit"</span>&gt;Sign in&lt;/Button&gt;
+    &lt;/form&gt;
+  );
+}</div><div class="terminal"><b>TERMINAL　　PROBLEMS 0　　BUILD　　TESTS　　LOGS</b><br>$ npm run dev<br><span class="green">✓ VITE ready in 517ms</span><br>➜ Local: http://localhost:5173/<br><span class="green">✓ HMR update /src/components/LoginForm.tsx</span></div></div>
+<div class="agent"><div class="agenttitle"><span class="orb"></span>MARK AGENT <span style="float:right;color:var(--green);font-size:9px">WORKING</span></div><div class="task"><b>Build login & registration app</b><br><span class="muted">React · TypeScript · Tailwind CSS</span></div><div class="cap">EXECUTION TIMELINE</div><div class="steps">
+<div class="step done">Understanding request<small>Requirements extracted</small></div><div class="step done">Inspecting project<small>18 files indexed</small></div><div class="step done">Planning implementation<small>8 tasks generated</small></div><div class="step done">Installing dependencies<small>npm install complete</small></div><div class="step live">Building authentication UI<small>Editing AuthLayout.tsx…</small></div><div class="step">Running application<small>Waiting</small></div><div class="step">Testing & verification<small>Waiting</small></div></div><div class="progress"><i></i></div><div class="activity">CURRENT ACTION <span>LIVE</span><br><b>Writing src/components/AuthLayout.tsx</b></div></div></div></div>
+
+<section class="chatbox" aria-label="Mark chat prototype">
+  <div class="chathead">
+    <div><span class="chatorb"></span><strong>Talk to Mark</strong><small>Workspace assistant · prototype chat</small></div>
+    <span class="chatmode">WORKSPACE MODE</span>
+  </div>
+  <div class="chatmessages" id="chatMessages" aria-live="polite">
+    <div class="msg markmsg"><b>MARK</b><p>Hey! I'm ready to work on this workspace design. Tell me what you'd like to change, or send me a task to try out the interaction.</p></div>
+  </div>
+  <form class="chatcomposer" id="chatForm">
+    <textarea id="chatInput" rows="2" placeholder="Ask Mark to build, edit, research, debug, or change this design…" aria-label="Message Mark"></textarea>
+    <div class="composerfoot"><span>Enter to send · Shift + Enter for a new line</span><button class="sendbtn" type="submit">Send to Mark ↗</button></div>
+  </form>
+  <p class="chatnote" id="chatNote">Prototype only: messages are displayed locally and are not sent to your running Mark backend.</p>
+</section>
+
+
+</main>
+<script>
+const chatForm = document.getElementById("chatForm");
+const chatInput = document.getElementById("chatInput");
+const chatMessages = document.getElementById("chatMessages");
+function addChatMessage(kind, label, text) {
+  const item = document.createElement("div");
+  item.className = "msg " + (kind === "user" ? "usermsg" : "markmsg");
+  const who = document.createElement("b"); who.textContent = label;
+  const body = document.createElement("p"); body.textContent = text;
+  item.append(who, body); chatMessages.appendChild(item);
+  chatMessages.scrollTop = chatMessages.scrollHeight;
+}
+chatForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const message = chatInput.value.trim();
+  if (!message) return;
+  addChatMessage("user", "YOU", message);
+  chatInput.value = "";
+  addChatMessage("mark", "MARK · PROTOTYPE",
+    "I received your instruction in this prototype. The real Mark backend is not connected, so I cannot execute it yet. This is where Mark's actual response and live execution events will appear after AGY connects the interface.");
+});
+chatInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey) {
+    event.preventDefault(); chatForm.requestSubmit();
+  }
+});
+</script>
+</body></html>

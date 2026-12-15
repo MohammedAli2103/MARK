@@ -7,7 +7,10 @@ and revision management.
 
 from dataclasses import dataclass
 import json
+import logging
 import os
+from pathlib import Path
+import queue
 import re
 import threading
 import time
@@ -37,6 +40,25 @@ from backend.pdf.schema import (
 from backend.pdf.renderer import render
 from backend.pdf.validator import validate_pdf
 from backend.pdf.storage import storage, ArtifactRecord
+from backend.pdf.weasy_renderer import compile_markdown_to_pdf, is_weasyprint_available, QualityInspectionError
+from backend.pdf.design_system import detect_document_type
+from backend.pdf.quality_inspector import (
+    OutlineSection,
+    OutlineValidationResult,
+    normalize_outline_sections,
+    verify_document_outline,
+    deduplicate_sections,
+    insert_or_replace_section_in_order,
+    detect_unresolved_placeholders,
+    detect_missing_promised_elements,
+    repair_and_validate_list_block,
+    validate_content_blocks,
+    validate_code_syntax,
+    check_technical_consistency,
+)
+
+logger = logging.getLogger("Mark.PDFGenerator")
+DEFAULT_EXPORT_DIR = Path.home() / "Documents" / "Mark_Exports"
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434/api/chat")
 OLLAMA_MODEL = os.environ.get("MARK_MODEL", "qwen3.5:4b")
@@ -48,6 +70,269 @@ _generation_lock = threading.Lock()
 class GenerationBusyError(Exception):
     """Raised when another PDF generation job is currently occupying the GPU."""
     pass
+
+
+class GenerationCancelledError(Exception):
+    """Raised when the user explicitly aborts an active PDF generation task."""
+    pass
+
+
+class GenerationState:
+    """
+    Authoritative state manager for background PDF generation tasks.
+    Maintains active generation metadata, section progress history,
+    SSE subscriber fan-out queues, and cancellation signals.
+    """
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.is_generating: bool = False
+        self.artifact_id: Optional[str] = None
+        self.display_title: str = "Document"
+        self.prompt: str = ""
+        self.origin: str = "TEXT"
+        self.stage: str = "idle"  # idle, planning, drafting, validating, ready, failed, cancelled
+        self.message: str = ""
+        self.current_section: int = 0
+        self.total_sections: int = 0
+        self.progress_pct: int = 0
+        self.history: List[Dict[str, Any]] = []
+        self.error: Optional[str] = None
+        self.artifact: Optional[Dict[str, Any]] = None
+        self.subscribers: List[Any] = []
+        self.cancel_event = threading.Event()
+        self.active_stream: Any = None
+
+    def set_active_stream(self, stream_obj: Any):
+        with self._lock:
+            self.active_stream = stream_obj
+
+    def start_generation(
+        self,
+        artifact_id: str,
+        title: str,
+        prompt: str = "",
+        origin: str = "TEXT",
+        total_sections: int = 0,
+    ):
+        with self._lock:
+            self.cancel_event.clear()
+            cancel_requested.clear()
+            self.active_stream = None
+            self.is_generating = True
+            self.artifact_id = artifact_id
+            self.display_title = title
+            self.prompt = prompt
+            self.origin = origin
+            self.stage = "planning"
+            self.message = "Analyzing brief and constructing document outline..."
+            self.current_section = 0
+            self.total_sections = total_sections
+            self.progress_pct = 5
+            self.history = [{
+                "type": "progress",
+                "stage": self.stage,
+                "message": self.message,
+                "progress_pct": self.progress_pct,
+                "current_section": 0,
+                "total_sections": total_sections,
+                "artifact_id": artifact_id,
+                "display_title": title,
+                "token": f"[{self.message}]\n",
+            }]
+            self.error = None
+            self.artifact = None
+        self._broadcast(self.history[0])
+
+    def update_progress(
+        self,
+        stage: str,
+        message: str,
+        current_sec: Optional[int] = None,
+        total_secs: Optional[int] = None,
+    ):
+        with self._lock:
+            if not self.is_generating:
+                return
+            self.stage = stage
+            self.message = message
+            if current_sec is not None:
+                self.current_section = current_sec
+            if total_secs is not None and total_secs > 0:
+                self.total_sections = total_secs
+
+            if stage == "planning":
+                self.progress_pct = max(self.progress_pct, 10)
+            elif stage == "drafting":
+                if self.total_sections > 0:
+                    pct = 15 + int((self.current_section / self.total_sections) * 65)
+                    self.progress_pct = min(85, max(self.progress_pct, pct))
+                else:
+                    self.progress_pct = min(80, max(self.progress_pct, 25))
+            elif stage == "validating":
+                self.progress_pct = max(self.progress_pct, 88)
+            elif stage == "ready":
+                self.progress_pct = 100
+
+            event = {
+                "type": "progress",
+                "stage": stage,
+                "message": message,
+                "current_section": self.current_section,
+                "total_sections": self.total_sections,
+                "progress_pct": self.progress_pct,
+                "artifact_id": self.artifact_id,
+                "display_title": self.display_title,
+                "token": f"[{message}]\n",
+            }
+            self.history.append(event)
+        self._broadcast(event)
+
+    def notify(
+        self,
+        stage: str,
+        message: str = "",
+        current_sec: Optional[int] = None,
+        total_secs: Optional[int] = None,
+        *args,
+        **kwargs,
+    ):
+        """
+        Progress callback alias for callers or event emitters.
+        Accepts (stage, message) or keyword arguments and updates progress.
+        """
+        self.update_progress(stage, message, current_sec=current_sec, total_secs=total_secs)
+
+    def emit(
+        self,
+        stage: str,
+        message: str = "",
+        current_sec: Optional[int] = None,
+        total_secs: Optional[int] = None,
+        *args,
+        **kwargs,
+    ):
+        """Alias for notify / update_progress."""
+        self.update_progress(stage, message, current_sec=current_sec, total_secs=total_secs)
+
+    def finish_generation(self, artifact_dict: Optional[Dict[str, Any]] = None, reply: str = ""):
+        with self._lock:
+            self.is_generating = False
+            self.stage = "ready"
+            self.message = f"Document ready: '{self.display_title}'"
+            self.progress_pct = 100
+            self.artifact = artifact_dict or {}
+            event = {
+                "type": "artifact",
+                "done": True,
+                "reply": reply,
+                "artifact": artifact_dict or {},
+                "stage": "ready",
+                "progress_pct": 100,
+            }
+            self.history.append(event)
+        self._broadcast(event)
+
+    def fail_generation(self, error_message: str):
+        with self._lock:
+            self.is_generating = False
+            self.stage = "failed"
+            self.error = error_message
+            self.message = error_message
+            event = {
+                "type": "error",
+                "done": True,
+                "error": error_message,
+                "reply": f"Generation failed: {error_message}",
+                "stage": "failed",
+            }
+            self.history.append(event)
+        self._broadcast(event)
+
+    def cancel_generation(self, reason: str = "Generation aborted by user"):
+        with self._lock:
+            self.cancel_event.set()
+            cancel_requested.set()
+            if self.active_stream is not None:
+                try:
+                    self.active_stream.close()
+                except Exception:
+                    pass
+                self.active_stream = None
+            self.is_generating = False
+            self.stage = "cancelled"
+            self.message = reason
+            self.error = reason
+            event = {
+                "type": "cancelled",
+                "done": True,
+                "error": reason,
+                "reply": reason,
+                "stage": "cancelled",
+            }
+            self.history.append(event)
+        self._broadcast(event)
+
+    def request_cancel(self):
+        with self._lock:
+            self.cancel_event.set()
+            cancel_requested.set()
+            self.stage = "cancelled"
+            if self.active_stream is not None:
+                try:
+                    self.active_stream.close()
+                except Exception:
+                    pass
+                self.active_stream = None
+
+    def is_cancelled(self) -> bool:
+        return self.cancel_event.is_set()
+
+    def get_status(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "is_generating": self.is_generating,
+                "artifact_id": self.artifact_id,
+                "display_title": self.display_title,
+                "prompt": self.prompt,
+                "origin": self.origin,
+                "stage": self.stage,
+                "message": self.message,
+                "current_section": self.current_section,
+                "total_sections": self.total_sections,
+                "progress_pct": self.progress_pct,
+                "error": self.error,
+                "artifact": self.artifact,
+                "history": list(self.history),
+            }
+
+    def subscribe(self) -> Any:
+        q = queue.Queue(maxsize=100)
+        with self._lock:
+            for item in self.history:
+                try:
+                    q.put_nowait(item)
+                except Exception:
+                    pass
+            self.subscribers.append(q)
+        return q
+
+    def unsubscribe(self, q: Any):
+        with self._lock:
+            if q in self.subscribers:
+                self.subscribers.remove(q)
+
+    def _broadcast(self, event: Dict[str, Any]):
+        with self._lock:
+            subs = list(self.subscribers)
+        for q in subs:
+            try:
+                q.put_nowait(event)
+            except Exception:
+                pass
+
+
+generation_state = GenerationState()
+cancel_requested = generation_state.cancel_event
 
 
 def extract_and_parse_json(text: str) -> Any:
@@ -84,7 +369,17 @@ def extract_and_parse_json(text: str) -> Any:
     except json.JSONDecodeError:
         # Clean up any trailing commas before } or ]
         fixed = re.sub(r",\s*([\]}])", r"\1", json_str)
-        return json.loads(fixed)
+        try:
+            return json.loads(fixed)
+        except json.JSONDecodeError:
+            import ast
+            try:
+                parsed_ast = ast.literal_eval(json_str)
+                if isinstance(parsed_ast, (dict, list)):
+                    return parsed_ast
+            except Exception:
+                pass
+            raise
 
 
 def call_ollama_structured(
@@ -99,7 +394,7 @@ def call_ollama_structured(
     req_body = {
         "model": OLLAMA_MODEL,
         "messages": messages,
-        "stream": False,
+        "stream": True,
         "format": "json",
         "think": not DISABLE_THINKING if not DISABLE_THINKING else False,
         "keep_alive": "60m",
@@ -114,6 +409,10 @@ def call_ollama_structured(
     last_error = None
 
     for attempt in range(retries + 1):
+        if cancel_requested.is_set() or generation_state.is_cancelled():
+            raise GenerationCancelledError("Generation cancelled by user")
+
+        resp = None
         try:
             data = json.dumps(req_body).encode("utf-8")
             req = urllib.request.Request(
@@ -122,12 +421,34 @@ def call_ollama_structured(
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                result = json.loads(resp.read().decode("utf-8"))
+            resp = urllib.request.urlopen(req, timeout=timeout)
+            generation_state.set_active_stream(resp)
 
-            content = result.get("message", {}).get("content", "")
+            chunks: List[str] = []
+            for line in resp:
+                if cancel_requested.is_set() or generation_state.is_cancelled():
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                    raise GenerationCancelledError("Generation cancelled by user")
+                if not line:
+                    continue
+                try:
+                    chunk_obj = json.loads(line.decode("utf-8"))
+                    msg_piece = chunk_obj.get("message", {}).get("content", "")
+                    if msg_piece:
+                        chunks.append(msg_piece)
+                    if chunk_obj.get("done"):
+                        break
+                except Exception:
+                    pass
+
+            content = "".join(chunks)
             return extract_and_parse_json(content)
 
+        except GenerationCancelledError:
+            raise
         except (json.JSONDecodeError, ValueError) as parse_err:
             last_error = parse_err
             if attempt < retries:
@@ -137,33 +458,61 @@ def call_ollama_structured(
                     "content": f"Your previous response was not valid JSON ({parse_err}). Respond ONLY with a valid, raw JSON object.",
                 })
                 req_body["messages"] = current_messages
-        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError) as net_err:
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError) as net_err:
+            if cancel_requested.is_set() or generation_state.is_cancelled():
+                raise GenerationCancelledError("Generation cancelled by user")
             raise RuntimeError(f"Cannot reach Ollama at {OLLAMA_URL}: {net_err}")
+        finally:
+            generation_state.set_active_stream(None)
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
 
     raise ValueError(f"Failed to obtain valid JSON from model after {retries + 1} attempts: {last_error}")
 
 
 # ════════════════════════════════════════════════════════════
-# INTENT DETECTION
+# INTENT DETECTION & CONSTANTS
 # ════════════════════════════════════════════════════════════
 
-PDF_CREATE_PATTERNS = [
-    # 1. Action verb followed by document noun (e.g., make, create, generate, give, save, export, convert, turn into, write, prepare, build, produce, draft, download, compile)
-    re.compile(r"\b(?:create|make|generate|produce|build|export|draft|write|prepare|give|save|convert|turn|compile|download)\b.*?\b(?:pdf|document|report|study guide|cheat sheet|resume|résumé|notes)\b", re.IGNORECASE),
-    # 2. "as pdf" or "in pdf" or "into pdf"
-    re.compile(r"\b(?:as|in|into)\s+(?:a\s+)?pdf\b", re.IGNORECASE),
-    # 3. "pdf with", "pdf of", "pdf containing", "pdf about", "pdf on", "pdf for"
-    re.compile(r"\bpdf\s+(?:with|containing|of|about|on|for)\b", re.IGNORECASE),
-    # 4. "I need a pdf" or "want a pdf"
-    re.compile(r"\b(?:need|want)\s+(?:a\s+)?(?:pdf|document|report|resume|résumé)\b", re.IGNORECASE),
-]
+CREATE_NEW_DOCUMENT = "create"
+REVISE_EXISTING_DOCUMENT = "revise"
+
+DOC_NOUNS_PATTERN = r"(?:pdf|document|report|cheat\s+sheet|study\s+guide|resume|résumé|notes|paper|manual)"
+CREATE_VERBS_PATTERN = r"(?:create|generate|produce|build|draft|write|prepare|compile)"
+
+# Explicit creation requests starting with creation action verbs
+PDF_CREATE_START_PATTERN = re.compile(
+    r"^(?:please\s+|can\s+you\s+(?:please\s+)?|could\s+you\s+(?:please\s+)?|mark[,\s]+|agy[,\s]+)*"
+    r"(?:"
+    rf"{CREATE_VERBS_PATTERN}\s+(?:a\s+|an\s+|the\s+|me\s+a\s+|another\s+)?{DOC_NOUNS_PATTERN}"
+    rf"|make\s+(?:a|an|another|me\s+a)\s+{DOC_NOUNS_PATTERN}"
+    rf"|make\s+the\s+{DOC_NOUNS_PATTERN}\s+(?:about|on|for)"
+    rf"|create\s+another\s+{DOC_NOUNS_PATTERN}"
+    r")\b",
+    re.IGNORECASE,
+)
 
 PDF_REVISE_PATTERNS = [
-    re.compile(r"\b(?:revise|update|modify|edit|change|add to|remove from|make the|shorten|expand)\b.*?\b(?:the|this|that|previous)?\s*(?:pdf|document|report|resume|intro|introduction|conclusion|section|title)\b", re.IGNORECASE),
-    re.compile(r"\b(?:make|add|insert|append|change)\b.*?\b(?:shorter|longer|different|conclusion|introduction|section)\b.*?\b(?:in|to|from)\b.*?\b(?:the|this|that)?\s*(?:pdf|document|report)\b", re.IGNORECASE),
-    re.compile(r"\b(?:second|new|another)\s+version\b.*?\b(?:of the pdf|with a different)\b", re.IGNORECASE),
-    re.compile(r"\bmake\s+(?:the\s+)?(?:intro|introduction|conclusion|section|summary)\s+(?:shorter|longer|briefer|more concise)\b", re.IGNORECASE),
-    re.compile(r"\b(?:add|include|insert|append)\b.*?\b(?:certification|certificate|section|skill|table)\b", re.IGNORECASE),
+    re.compile(rf"\b(?:revise|edit|update|modify|amend|rewrite|reword)\b.*?\b(?:the|this|that|my|our)?\s*(?:existing|previous|prior|earlier|last)?\s*{DOC_NOUNS_PATTERN}\b", re.IGNORECASE),
+    re.compile(r"\b(?:edit|revise|update|modify|change|rewrite)\s+(?:page\s+\d+|section\s+\d+|part\s+\d+|chapter\s+\d+)\b", re.IGNORECASE),
+    re.compile(rf"\b(?:page\s+\d+|section\s+\d+)\s+of\s+(?:the|this|that|my|our)?\s*(?:existing|previous|prior|earlier|last)?\s*{DOC_NOUNS_PATTERN}\b", re.IGNORECASE),
+    re.compile(rf"\bmake\s+(?:the\s+)?(?:intro|introduction|conclusion|section|summary|title|heading|text|body|{DOC_NOUNS_PATTERN})\s+(?:shorter|longer|briefer|more concise|cleaner|different)\b", re.IGNORECASE),
+    re.compile(rf"\b(?:add|insert|append)\b.*?\b(?:conclusion|section|summary|overview|introduction|intro)\b.*?\b(?:to|in)\s+(?:the|this|that|our)?\s*{DOC_NOUNS_PATTERN}\b", re.IGNORECASE),
+    re.compile(rf"\b(?:shorten|expand|lengthen)\b.*?\b(?:the|this|that|my)?\s*(?:intro|introduction|conclusion|section|summary|title|{DOC_NOUNS_PATTERN})\b", re.IGNORECASE),
+    re.compile(rf"\b(?:second|next|new)\s+version\s+of\s+(?:the|this|that)?\s*{DOC_NOUNS_PATTERN}\b", re.IGNORECASE),
+]
+
+PDF_CREATE_PATTERNS = [
+    re.compile(r"\b(?:save|export|convert|turn)\b.*?\b(?:as|into|to|in)\s+(?:a\s+)?pdf\b", re.IGNORECASE),
+    re.compile(r"\b(?:as|in|into)\s+(?:a\s+)?pdf\b", re.IGNORECASE),
+    re.compile(r"\bpdf\s+(?:with|containing|of|about|on|for)\b", re.IGNORECASE),
+    re.compile(rf"\b(?:need|want|give\s+me)\s+(?:a\s+)?{DOC_NOUNS_PATTERN}\b", re.IGNORECASE),
+    re.compile(rf"\b{CREATE_VERBS_PATTERN}\b.*?\b{DOC_NOUNS_PATTERN}\b", re.IGNORECASE),
+    re.compile(rf"\bmake\s+me\s+a\b.*?\b{DOC_NOUNS_PATTERN}\b", re.IGNORECASE),
+    re.compile(rf"\bmake\s+(?:a|an)\s+{DOC_NOUNS_PATTERN}\b", re.IGNORECASE),
 ]
 
 # Exclusion patterns (ordinary conversational questions that should NOT trigger tool generation)
@@ -180,28 +529,69 @@ PDF_EXCLUDE_PATTERNS = [
     re.compile(r"^\s*how\s+does\s+a\s+pdf\s+document\s+differ\b", re.IGNORECASE),
 ]
 
+# Explicit chat-preference / anti-PDF directives
+CHAT_ONLY_EXCLUDE_PATTERNS = [
+    re.compile(r"\b(?:in\s+chat|in\s+the\s+chat|in\s+chat\s+only|just\s+in\s+chat|here\s+in\s+chat|directly\s+in\s+chat)\b", re.IGNORECASE),
+    re.compile(r"\b(?:not\s+in\s+pdf|no\s+pdf|don'?t\s+create\s+(?:a\s+)?pdf|without\s+(?:a\s+)?pdf)\b", re.IGNORECASE),
+]
+
+# Code-oriented indicators: When present, code MUST be provided in chat unless user explicitly mentions PDF
+CODE_INTENT_PATTERN = re.compile(
+    r"\b("
+    r"code|coding|script|function|class|method|algorithm|implementation|program|module|snippet|"
+    r"unit\s+test|test\s+case|syntax|debug|refactor|compile|regex|"
+    r"python|javascript|typescript|c\+\+|cpp|csharp|c#|golang|rust|ruby|php|html|css|sql|bash|powershell|"
+    r"java|kotlin|swift|scala|r\s+script"
+    r")\b",
+    re.IGNORECASE,
+)
+
 
 def detect_pdf_intent(message: str) -> Tuple[Optional[str], Dict[str, Any]]:
     """
     Deterministically detects whether a message is requesting PDF creation, revision, or neither.
-    Returns (intent, params) where intent is 'create', 'revise', or None.
+    Returns (intent, params) where intent is CREATE_NEW_DOCUMENT ('create'),
+    REVISE_EXISTING_DOCUMENT ('revise'), or None.
+
+    Policy:
+    - If user requests code/programming/scripts, Mark delivers code directly in chat.
+    - Code is placed in a PDF ONLY if the user explicitly mentions 'pdf' (e.g. 'in a pdf', 'as a pdf').
+    - If user explicitly requests output 'in chat' or says 'not in pdf', PDF creation is suppressed.
     """
     clean = message.strip()
 
-    # 1. Check exclusions first
+    # 1. Check chat-only / anti-PDF preferences
+    for cop in CHAT_ONLY_EXCLUDE_PATTERNS:
+        if cop.search(clean):
+            return None, {}
+
+    # 2. Check exclusions first (conversational questions that should NOT trigger PDF creation/revision)
     for ep in PDF_EXCLUDE_PATTERNS:
         if ep.search(clean):
             return None, {}
 
-    # 2. Check revision patterns
+    # 3. Code-First Guard:
+    # If the user asks for code, programming, scripts, functions, classes, or algorithms,
+    # Mark MUST deliver the code directly in chat.
+    # ONLY if the user EXPLICITLY mentions "pdf" should Mark enter the PDF generation workflow.
+    if CODE_INTENT_PATTERN.search(clean):
+        has_explicit_pdf = bool(re.search(r"\bpdf(?:s)?\b", clean, re.IGNORECASE))
+        if not has_explicit_pdf:
+            return None, {}
+
+    # 4. Check explicit creation commands at the start of the user request
+    if PDF_CREATE_START_PATTERN.search(clean):
+        return CREATE_NEW_DOCUMENT, {"brief": clean}
+
+    # 5. Check explicit revision patterns (requires targeting an existing document or document component)
     for rp in PDF_REVISE_PATTERNS:
         if rp.search(clean):
-            return "revise", {"instruction": clean}
+            return REVISE_EXISTING_DOCUMENT, {"instruction": clean}
 
-    # 3. Check creation patterns
+    # 6. Check general creation patterns
     for cp in PDF_CREATE_PATTERNS:
         if cp.search(clean):
-            return "create", {"brief": clean}
+            return CREATE_NEW_DOCUMENT, {"brief": clean}
 
     return None, {}
 
@@ -724,39 +1114,24 @@ def number_guard(
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     """
     1. Number guard: after generating any document, collect every number/percentage in the generated text.
-    Remove, or replace with a placeholder, any figure not present in the user's request or provided source text.
-    Apply to resumes always, and to reports when the user supplied numbers. Log what was stripped.
-    For resumes, uses grammatical removal without leaving '[metric]'.
+    For resumes: uses clean_resume_metrics_text to grammatically rephrase unverified metrics
+    without leaving '[metric]' or hallucinated percentages/numbers.
+    For non-resume documents (reports, study notes, cheat sheets, academic papers): factual technical numbers
+    (complexities like O(1), counts, sizes, dates, steps) are essential and MUST NEVER be replaced
+    with '[figure]' placeholders.
     """
+    if not is_resume:
+        return blocks, []
+
     user_text = f"{user_prompt} {conversation_context or ''}"
     user_digits = set(re.findall(r"\d+", user_text))
-    has_user_numbers = len(user_digits) > 0
-
-    is_math_tables = any(w in user_prompt.lower() for w in ["multiplication", "table 1", "table 2", "times table", "math table"])
-    if not is_resume and is_math_tables:
-        return blocks, []
-
-    if not is_resume and not has_user_numbers:
-        return blocks, []
 
     stripped_log = []
 
     def clean_text(text: str) -> str:
-        if is_resume:
-            cleaned, stripped = clean_resume_metrics_text(text, user_digits)
-            stripped_log.extend(stripped)
-            return cleaned
-
-        # For reports with user numbers:
-        num_pattern = re.compile(r"\b\d+(?:\.\d+)?%|\b\d+(?:\.\d+)?(?:[kKmMgGtTpP][bB]?)?\+?")
-        def repl(match):
-            fig = match.group(0)
-            digits = re.sub(r"\D", "", fig)
-            if digits in user_digits:
-                return fig
-            stripped_log.append(fig)
-            return "[figure]"
-        return num_pattern.sub(repl, text)
+        cleaned, stripped = clean_resume_metrics_text(text, user_digits)
+        stripped_log.extend(stripped)
+        return cleaned
 
     cleaned_blocks = []
     for b in blocks:
@@ -964,8 +1339,466 @@ def normalize_resume_blocks(blocks: List[Dict[str, Any]], user_prompt: str) -> L
 
 
 # ════════════════════════════════════════════════════════════
-# STAGED DOCUMENT GENERATION
+# DOCUMENT CONVERSION & WEASYPRINT RENDERING BRIDGE
 # ════════════════════════════════════════════════════════════
+
+def doc_model_to_markdown(doc_model: DocumentModel) -> str:
+    """
+    Converts a structured DocumentModel into publication-grade Markdown,
+    preserving headings, code blocks with syntax highlighting language,
+    tables, lists, callouts, quotes, and reference lists.
+    """
+    lines: List[str] = []
+
+    # Title & Subtitle
+    title = doc_model.meta.title if doc_model.meta and doc_model.meta.title else "Technical Document"
+    subtitle = doc_model.meta.subtitle if doc_model.meta else ""
+
+    lines.append(f"# {title}")
+    if subtitle:
+        lines.append(f"\n*{subtitle}*\n")
+    else:
+        lines.append("")
+
+    for block in doc_model.blocks:
+        b_type = block.type
+        data = block.data or {}
+
+        if b_type == "heading":
+            lvl = int(data.get("level", 2))
+            prefix = "#" * max(1, min(6, lvl))
+            lines.append(f"\n{prefix} {data.get('text', '')}\n")
+
+        elif b_type == "paragraph":
+            lines.append(f"{data.get('text', '')}\n")
+
+        elif b_type == "table":
+            headers = [str(h) for h in data.get("headers", [])]
+            rows = data.get("rows", [])
+            if headers:
+                lines.append("| " + " | ".join(headers) + " |")
+                lines.append("| " + " | ".join(["---"] * len(headers)) + " |")
+            for row in rows:
+                lines.append("| " + " | ".join(str(c) for c in row) + " |")
+            lines.append("")
+
+        elif b_type == "code":
+            lang = data.get("language", "")
+            code_text = data.get("code", "")
+            lines.append(f"```{lang}\n{code_text}\n```\n")
+            verif = data.get("verification")
+            if verif and isinstance(verif, dict):
+                badge_text = verif.get("badge_text")
+                if not badge_text and verif.get("status"):
+                    stat_val = verif.get("status")
+                    tc_val = verif.get("toolchain_version") or verif.get("toolchain_used", "")
+                    badge_text = f"[{stat_val.upper()}] {lang.upper()} ({tc_val})"
+                if badge_text:
+                    lines.append(f"*{badge_text}*\n")
+
+        elif b_type == "list":
+            ordered = bool(data.get("ordered", False))
+            items = data.get("items", [])
+            for i, itm in enumerate(items, 1):
+                clean_itm = str(itm).strip()
+                if ordered:
+                    # Strip redundant item numbering like '1. Step', preserving floats like '3.14'
+                    clean_itm = re.sub(r"^\[figure\][\.\)]\s*", "", clean_itm)
+                    clean_itm = re.sub(r"^\d+[\.\)]\s+(?=[A-Za-z\[])", "", clean_itm)
+                    lines.append(f"{i}. {clean_itm}")
+                else:
+                    lines.append(f"- {clean_itm}")
+            lines.append("")
+
+        elif b_type == "quote":
+            lines.append(f"> {data.get('text', '')}\n")
+
+        elif b_type == "callout":
+            c_type = data.get("type", "note").upper()
+            lines.append(f"> [!{c_type}]\n> {data.get('text', '')}\n")
+
+        elif b_type == "reference_list":
+            lines.append("\n## References\n")
+            for i, ref in enumerate(data.get("items", []), 1):
+                lines.append(f"{i}. {ref}")
+            lines.append("")
+
+        elif b_type == "page_break":
+            lines.append('\n<div style="page-break-after: always;"></div>\n')
+
+        elif b_type == "divider":
+            lines.append("\n---\n")
+
+    return "\n".join(lines).strip()
+
+
+def _render_document_to_pdf(
+    doc_model: DocumentModel,
+    prompt_or_instruction: str,
+    artifact_id: str,
+    notify: Callable[[str, str], None],
+) -> Tuple[bytes, int, List[str]]:
+    """
+    Renders a DocumentModel into PDF bytes with page count and warnings.
+    Prioritizes WeasyPrint with the Mark Intelligent Design System.
+    Falls back to ReportLab Platypus if WeasyPrint is unavailable or fails.
+    """
+    if is_weasyprint_available():
+        notify("rendering", "Compiling publication-grade PDF via WeasyPrint master engine...")
+        try:
+            md_content = doc_model_to_markdown(doc_model)
+            template_name = getattr(doc_model.style, "template", "report")
+            is_resume_doc = (template_name == "resume" or "resume" in (doc_model.meta.title or "").lower() or "resume" in prompt_or_instruction.lower())
+            doc_type_detected = detect_document_type(prompt_or_instruction, explicit_type=template_name)
+            temp_pdf_target = storage.root_dir / f"{artifact_id}_weasy.pdf"
+
+            resolved_path, inspection = compile_markdown_to_pdf(
+                markdown_content=md_content,
+                output_pdf_path=temp_pdf_target,
+                doc_type=doc_type_detected,
+                title=doc_model.meta.title or "Mark Document",
+                save_html_preview=True,
+                render_preview_image=True,
+                user_prompt=prompt_or_instruction,
+                is_resume=is_resume_doc,
+            )
+            if temp_pdf_target.is_file() and temp_pdf_target.stat().st_size > 0:
+                pdf_bytes = temp_pdf_target.read_bytes()
+                page_count = inspection.get("page_count", 1)
+                warnings = inspection.get("warnings", [])
+                logger.info(f"[WeasyRenderer] Successfully compiled {doc_type_detected}: {page_count} pages, {len(pdf_bytes)} bytes")
+                return pdf_bytes, page_count, warnings
+        except QualityInspectionError:
+            # Re-raise quality inspection failures directly so defective content is not masked by ReportLab fallback
+            raise
+        except Exception as weasy_err:
+            logger.warning(f"WeasyPrint rendering encountered an issue ({weasy_err}); falling back to ReportLab.")
+
+    # Fallback: ReportLab Platypus
+    notify("rendering", "Rendering PDF layout via isolated ReportLab subprocess...")
+    render_res = render(doc_model, timeout=RENDER_TIMEOUT_SECONDS)
+    if not render_res.success:
+        raise RuntimeError(f"Rendering failed: {render_res.error_message or render_res.error_code}")
+    return render_res.pdf_bytes, render_res.page_count, render_res.warnings
+
+
+# ════════════════════════════════════════════════════════════
+# STAGED DOCUMENT GENERATION & SECTION DRAFTING
+# ════════════════════════════════════════════════════════════
+
+def _draft_section_chunk(
+    sec: OutlineSection,
+    total_secs: int,
+    title: str,
+    subtitle: str,
+    safe_prompt: str,
+    safe_context: str,
+    mark_facts: str,
+    is_self_topic: bool,
+    is_resume_doc: bool,
+    is_repair_attempt: bool = False,
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """
+    Drafts content blocks for a single outline section.
+    Enforces stable section_id tagging and authoritative level-2 heading.
+    """
+    sec_warnings: List[str] = []
+    idx = sec.order
+    sec_title = sec.title
+    sec_brief = sec.brief
+
+    if cancel_requested.is_set():
+        raise GenerationCancelledError("Generation cancelled by user")
+
+    # 1. Multiplication Table Optimization
+    is_mult_table = any(w in sec_title.lower() for w in ["multiplication", "table 1", "table 2", "table 3", "table 4", "table 5"])
+    if is_mult_table and not is_resume_doc:
+        num_match = re.search(r"\b([1-5])\b", sec_title)
+        n = int(num_match.group(1)) if num_match else idx
+        mult_rows = [[f"{n} × {i}", f"{n * i}"] for i in range(1, 11)]
+        sec_blocks = [
+            {"type": "heading", "data": {"level": 2, "text": sec_title, "section_id": sec.id, "outline_order": sec.order}, "section_id": sec.id, "outline_order": sec.order},
+            {"type": "paragraph", "data": {"text": f"Multiplication calculations for the number {n} from 1 through 10.", "section_id": sec.id, "outline_order": sec.order}, "section_id": sec.id, "outline_order": sec.order},
+            {"type": "table", "data": {"headers": ["Expression", "Product"], "rows": mult_rows, "section_id": sec.id, "outline_order": sec.order}, "section_id": sec.id, "outline_order": sec.order},
+        ]
+        return sec_blocks, []
+
+    # 2. Build Structured Prompt
+    if is_resume_doc:
+        sec_prompt = (
+            f"DOCUMENT TITLE: '{title}'\n"
+            f"DOCUMENT TOPIC: Professional Resume for {title}\n"
+            f"SECTION TITLE: '{sec_title}'\n"
+            "DIRECTIVE: Stay strictly on this topic; do not mention subjects from other documents.\n\n"
+            f"Candidate prompt and context:\n{safe_prompt}\n{safe_context}\n\n"
+            "STRICT RESUME RULES:\n"
+            "1. Factual grounding: Use ONLY facts explicitly provided above. Never invent employers, dates, metrics, or schools. "
+            "Reuse company names and technologies from the user prompt EXACTLY as given.\n"
+            "2. Missing facts: If something is missing (e.g. dates or locations), use a clearly marked placeholder like '[Add dates]' or omit it. Never fabricate numbers or metrics.\n"
+            "3. No narrative paragraphs: Resume sections must NOT contain narrative paragraphs. No 'Key takeaway' callouts. No third-person text.\n"
+            "4. Structured entries: For work experience, structure each job entry with Subheading (level 3) and bullet list.\n"
+            "5. Skills / Education: Use concise bullet lists or category lines.\n"
+            "6. Compact 1-Page constraint: Keep text concise so it strictly fits on 1 single page.\n\n"
+            "Output valid JSON format:\n"
+            "{\n"
+            '  "blocks": [\n'
+            f'    {{"type": "heading", "data": {{"level": 2, "text": "{sec_title}"}}}},\n'
+            '    {"type": "heading", "data": {"level": 3, "text": "Software Engineer | Company Name"}},\n'
+            '    {"type": "paragraph", "data": {"text": "2021 – Present | San Francisco, CA"}},\n'
+            '    {"type": "list", "data": {"ordered": false, "items": ["Designed scalable backend APIs", "Automated deployment pipelines"]}}\n'
+            "  ]\n"
+            "}\n"
+        )
+    else:
+        is_references_section = "reference" in sec_title.lower() or "sources" in sec_title.lower()
+        facts_text = f"\nTRUSTED SYSTEM FACTS (Ground your writing strictly in these facts):\n{mark_facts}\n" if is_self_topic else ""
+        code_req = bool(re.search(r"\b(?:code|implementations?|c program|c code|python code|java code|syntax reference|algorithm|programming)\b", f"{safe_prompt} {sec_title} {sec_brief}", re.I))
+        code_directive = (
+            "\nCRITICAL REQUIREMENT: The user's request explicitly requested code implementations ('" + safe_prompt + "'). "
+            "You MUST include at least one substantive, complete code block with working code: "
+            "{'type': 'code', 'data': {'language': 'c', 'code': '/* complete runnable code */'}}. "
+            "Do NOT omit the code block. "
+            "SYNTAX INTEGRITY: Write 100% valid, uncorrupted C syntax. Never use broken operators like '/= NULL' or '/>' (use '!= NULL' and '->'). "
+            "For pointer-based data structures (like Binary Search Trees), ensure complete, valid implementations of insert, search, and delete (handling 0, 1, and 2 children via inorder successor), and include proper memory allocation with malloc and free.\n"
+            if code_req else ""
+        )
+        repair_notice = (
+            f"\nCRITICAL REPAIR INSTRUCTION: Section '{sec_title}' is an essential, required part of the document outline. "
+            f"You MUST generate complete, substantive content including conceptual explanations, technical body paragraphs, and structured elements.\n"
+            if is_repair_attempt else ""
+        )
+        sec_prompt = (
+            f"USER'S OVERALL REQUEST: '{safe_prompt}'\n"
+            f"DOCUMENT TITLE: '{title}'\n"
+            f"DOCUMENT TOPIC: '{subtitle or title}'\n"
+            f"SECTION TITLE: '{sec_title}' (Section {idx} of {total_secs})\n"
+            f"SECTION BRIEF: {sec_brief}\n"
+            f"{code_directive}"
+            f"{repair_notice}"
+            "DIRECTIVE: Stay strictly on this topic; do not mention subjects from other documents.\n"
+            f"{facts_text}"
+            f"Available context: {safe_context or 'None'}\n\n"
+            "REPORT DRAFTING RULES:\n"
+            "1. Opening paragraph required: Every section MUST begin with an informative conceptual opening paragraph (60-100 words) introducing the core principles before any bullets, lists, or tables.\n"
+            "2. Variety & Comparison: For sections covering multiple concepts, provide BOTH descriptive text AND a structured comparison table or bullet list.\n"
+            "3. Table Format: In tables, always provide 'headers' and 'rows'. Example: {'headers': ['Operation', 'Complexity', 'Description'], 'rows': [['Push', 'O(1)', 'Adds element']]}.\n"
+            "4. Drop the mandatory 'Key takeaway' line—do NOT include callout blocks labeled 'Key takeaway'.\n"
+            "5. Numerical accuracy: Do NOT state unverified benchmark numbers unless widely established; describe trends qualitatively.\n"
+            "6. Sources & References: "
+            + (
+                "If specific sources were provided in prompt/context, list them. If no verified sources were provided, output: 'No verified sources were provided'.\n"
+                if is_references_section else
+                "Do not fabricate citations.\n"
+            )
+            + "7. CODE BLOCKS: If this section covers programming, implementations, or algorithms, you MUST include substantive code blocks: {'type': 'code', 'data': {'language': 'c', 'code': '/* complete runnable code */'}}. Never use invalid tokens like '/= NULL' or '/>'. Ensure pointer dereferencing uses '->'.\n"
+            + "8. PRACTICE QUESTIONS: When presenting problems or exercises, include full worked solutions.\n"
+            + "9. ABSOLUTELY NO PLACEHOLDERS: NEVER output '[figure]', '[code]', '[TODO]', or '[placeholder]'. All numbers (e.g. O(1)) and code must be fully written out.\n"
+            + "10. TABLES VS LISTS: Never output table column headers as a list block. Tables must have both 'headers' and 'rows'.\n"
+            + "11. VALIDATION HONESTY: If this section covers testing or validation, report the actual execution environment. If no GCC/Clang compiler is available on the host, explicitly state: 'Compilation was not performed (compiler not installed on host). Structural syntax was validated heuristically.' Never manufacture false compiler output or claimed test passes.\n"
+            + "Generate valid JSON format:\n"
+            "{\n"
+            '  "blocks": [\n'
+            f'    {{"type": "heading", "data": {{"level": 2, "text": "{sec_title}"}}}},\n'
+            '    {"type": "paragraph", "data": {"text": "Content..."}},\n'
+            '    {"type": "table", "data": {"headers": ["Algorithm", "Time", "Space"], "rows": [["Search", "O(log n)", "O(1)"]]}},\n'
+            '    {"type": "list", "data": {"ordered": false, "items": ["Item 1", "Item 2"]}}\n'
+            "  ]\n"
+            "}\n"
+        )
+
+    if cancel_requested.is_set():
+        raise GenerationCancelledError("Generation cancelled by user")
+
+    sec_data = call_ollama_structured([
+        {"role": "system", "content": "You are Mark's Content Drafting Engine. Respond ONLY with valid raw JSON."},
+        {"role": "user", "content": sec_prompt},
+    ])
+
+    raw_sec_blocks = sec_data.get("blocks", [])
+
+    # Normalize raw blocks to dicts
+    sec_blocks: List[Dict[str, Any]] = []
+    for b in raw_sec_blocks:
+        if isinstance(b, str):
+            sec_blocks.append({"type": "paragraph", "data": {"text": b}})
+        elif isinstance(b, dict):
+            sec_blocks.append(b)
+
+    # 3. Quality check section for placeholders, syntax errors, or contradictions
+    sec_placeholders = []
+    for b in sec_blocks:
+        sec_placeholders.extend(detect_unresolved_placeholders(json.dumps(b), is_resume=is_resume_doc))
+    sec_missing = detect_missing_promised_elements(
+        sec_blocks,
+        prompt=f"{sec_title} {sec_brief}",
+        title=sec_title,
+        subtitle=sec_brief,
+        section_titles=[sec_title],
+    )
+    sec_code_errors = []
+    for b in sec_blocks:
+        if b.get("type") == "code":
+            c_code = b.get("data", {}).get("code", "")
+            c_lang = b.get("data", {}).get("language", "")
+            c_res = validate_code_syntax(c_code, c_lang)
+            if isinstance(b.get("data"), dict):
+                b["data"]["verification"] = {
+                    "valid": c_res.valid,
+                    "status": "syntax_checked" if (c_res.valid and c_res.runnable_status) else ("missing_toolchain" if c_res.valid else "syntax_error"),
+                    "language": c_res.language,
+                    "toolchain_used": c_res.toolchain_used,
+                    "badge_text": (
+                        f"[SYNTAX OK] {c_res.language.upper()} ({c_res.toolchain_used})"
+                        if (c_res.valid and c_res.runnable_status)
+                        else (
+                            f"[UNCOMPILED - NO HOST COMPILER] {c_res.language.upper()}"
+                            if c_res.valid
+                            else f"[SYNTAX ERROR] {c_res.language.upper()}"
+                        )
+                    ),
+                }
+            if not c_res.valid:
+                sec_code_errors.extend(c_res.errors)
+
+    sec_tech_errors = check_technical_consistency(sec_blocks, prompt=f"{safe_prompt} {sec_title}", title=title)
+
+    if (sec_placeholders or sec_missing or sec_code_errors or sec_tech_errors) and not is_mult_table:
+        retry_reasons = []
+        if sec_placeholders:
+            retry_reasons.append(f"Forbidden placeholders found: {sec_placeholders[:3]}")
+        if sec_missing:
+            retry_reasons.extend(sec_missing)
+        if sec_code_errors:
+            retry_reasons.append(f"Code syntax errors: {sec_code_errors[:2]}")
+        if sec_tech_errors:
+            retry_reasons.append(f"Technical consistency issues: {sec_tech_errors[:2]}")
+
+        logger.info(f"[QualityGuard] Section '{sec_title}' has defects ({retry_reasons}). Retrying once...")
+        sec_retry_msg = (
+            f"CRITICAL REVISION for section '{sec_title}':\n"
+            f"Your previous output had defects:\n"
+            + "\n".join(f"- {r}" for r in retry_reasons) + "\n\n"
+            "Regenerate this section completely. Strictly obey:\n"
+            "- NEVER output '[figure]', '[code]', or any placeholder. Output exact numbers (e.g. O(1)), indices, and text.\n"
+            "- Code syntax must be 100% valid with balanced delimiters and statements ending in semicolons.\n"
+            "- Obey technical disciplines: Queues are strictly FIFO; Stacks are strictly LIFO.\n"
+            "- If code/implementations were promised, you MUST include a complete code block: {'type': 'code', 'data': {'language': 'c', 'code': '...'}}.\n"
+            "- If questions/solutions were promised, you MUST include full worked solutions.\n\n"
+            + sec_prompt
+        )
+        if cancel_requested.is_set():
+            raise GenerationCancelledError("Generation cancelled by user")
+        sec_data_retry = call_ollama_structured([
+            {"role": "system", "content": "You are Mark's Content Drafting Engine. Respond ONLY with valid raw JSON fixing the defects."},
+            {"role": "user", "content": sec_retry_msg},
+        ])
+        sec_blocks_retry = sec_data_retry.get("blocks", [])
+        if sec_blocks_retry:
+            clean_retry = []
+            for b in sec_blocks_retry:
+                if isinstance(b, str):
+                    clean_retry.append({"type": "paragraph", "data": {"text": b}})
+                elif isinstance(b, dict):
+                    clean_retry.append(b)
+            if clean_retry:
+                sec_blocks = clean_retry
+
+    # 4. Safe list repair on section blocks
+    clean_sec_blocks = []
+    for b in sec_blocks:
+        if b.get("type") == "list":
+            rep, rep_w = repair_and_validate_list_block(b)
+            if rep is not None:
+                clean_sec_blocks.append(rep)
+            if rep_w:
+                sec_warnings.extend(rep_w)
+        else:
+            clean_sec_blocks.append(b)
+    sec_blocks = clean_sec_blocks
+
+    if not sec_blocks:
+        return [], [f"Drafting engine returned no content blocks for section '{sec_title}'."]
+
+    # 5. Strict Authoritative Heading and Stable ID Enforcement
+    if sec_blocks[0].get("type") != "heading":
+        sec_blocks.insert(0, {
+            "type": "heading",
+            "data": {
+                "level": 2,
+                "text": sec.title,
+                "section_id": sec.id,
+                "outline_order": sec.order,
+            },
+            "section_id": sec.id,
+            "outline_order": sec.order,
+        })
+    else:
+        sec_blocks[0]["data"]["level"] = 2
+        sec_blocks[0]["data"]["text"] = sec.title
+        sec_blocks[0]["data"]["section_id"] = sec.id
+        sec_blocks[0]["data"]["outline_order"] = sec.order
+        sec_blocks[0]["section_id"] = sec.id
+        sec_blocks[0]["outline_order"] = sec.order
+
+    # Tag all subsequent blocks with stable section_id and outline_order
+    for b in sec_blocks[1:]:
+        if isinstance(b, dict):
+            b["section_id"] = sec.id
+            b["outline_order"] = sec.order
+            if "data" in b and isinstance(b["data"], dict):
+                b["data"]["section_id"] = sec.id
+                b["data"]["outline_order"] = sec.order
+
+    # 6. Topical coherence check
+    is_coherent, shared_count, leaked = validate_section_topical_coherence(
+        sec_blocks,
+        doc_title=title,
+        doc_subtitle=subtitle or title,
+        sec_title=sec_title,
+        sec_brief=sec_brief,
+        is_self_topic=is_self_topic,
+    )
+    if not is_coherent and sec_blocks:
+        retry_user_msg = (
+            f"CRITICAL CORRECTION: Your previous draft for section '{sec_title}' deviated from topic or leaked foreign concepts: {leaked}.\n"
+            f"DOCUMENT TITLE: '{title}'\n"
+            f"DOCUMENT TOPIC: '{subtitle or title}'\n"
+            "DIRECTIVE: Stay strictly on this topic.\n"
+            f"{facts_text}\n"
+            + sec_prompt
+        )
+        if cancel_requested.is_set():
+            raise GenerationCancelledError("Generation cancelled by user")
+        sec_data_retry = call_ollama_structured([
+            {"role": "system", "content": "You are Mark's Content Drafting Engine. Respond ONLY with valid raw JSON strictly on topic."},
+            {"role": "user", "content": retry_user_msg},
+        ])
+        sec_blocks_retry = sec_data_retry.get("blocks", [])
+        if sec_blocks_retry:
+            sec_blocks = [b if isinstance(b, dict) else {"type": "paragraph", "data": {"text": b}} for b in sec_blocks_retry]
+            # Re-enforce authoritative heading and tagging
+            if not sec_blocks or sec_blocks[0].get("type") != "heading":
+                sec_blocks.insert(0, {
+                    "type": "heading",
+                    "data": {"level": 2, "text": sec.title, "section_id": sec.id, "outline_order": sec.order},
+                    "section_id": sec.id,
+                    "outline_order": sec.order,
+                })
+            else:
+                sec_blocks[0]["data"]["level"] = 2
+                sec_blocks[0]["data"]["text"] = sec.title
+                sec_blocks[0]["data"]["section_id"] = sec.id
+                sec_blocks[0]["data"]["outline_order"] = sec.order
+                sec_blocks[0]["section_id"] = sec.id
+            for b in sec_blocks[1:]:
+                if isinstance(b, dict):
+                    b["section_id"] = sec.id
+                    b["outline_order"] = sec.order
+                    if "data" in b and isinstance(b["data"], dict):
+                        b["data"]["section_id"] = sec.id
+                        b["data"]["outline_order"] = sec.order
+
+    return sec_blocks, sec_warnings
 
 def generate_pdf_from_prompt(
     user_prompt: str,
@@ -977,7 +1810,8 @@ def generate_pdf_from_prompt(
     Ensures 1 concurrent job on GPU, prompt injection safety, schema validation,
     subprocess rendering with timeout, and PyPDF verification.
     """
-    def notify(stage: str, msg: str):
+    def notify(stage: str, msg: str, current_sec: Optional[int] = None, total_secs: Optional[int] = None):
+        generation_state.update_progress(stage, msg, current_sec=current_sec, total_secs=total_secs)
         if progress_callback:
             progress_callback(stage, msg)
 
@@ -988,10 +1822,14 @@ def generate_pdf_from_prompt(
             "Please wait a moment until that task finishes before initiating another generation."
         )
 
+    cancel_requested.clear()
     artifact_id = str(uuid.uuid4())
     display_title = "Document"
+    generation_state.start_generation(artifact_id, display_title, prompt=user_prompt)
 
     try:
+        if cancel_requested.is_set():
+            raise GenerationCancelledError("Generation cancelled by user")
         notify("planning", "Analyzing brief and constructing document outline...")
 
         # Sanitize and isolate conversation context / prompt against prompt injection
@@ -999,11 +1837,42 @@ def generate_pdf_from_prompt(
         is_self_topic = is_mark_self_topic(safe_prompt)
         mark_facts = get_mark_system_facts() if is_self_topic else ""
 
-        if conversation_context and has_prior_turn_reference(safe_prompt):
+        if conversation_context and (has_prior_turn_reference(safe_prompt) or "<web_search_results" in conversation_context or "<uploaded_document_context" in conversation_context):
             clean_ctx = sanitize_conversation_context(conversation_context)
-            safe_context = f"\n=== USER REFERENCE CONTEXT ===\n{clean_ctx[:3000]}\n=== END CONTEXT ===\n" if clean_ctx else ""
+            safe_context = f"\n=== USER REFERENCE CONTEXT ===\n{clean_ctx[:4000]}\n=== END CONTEXT ===\n" if clean_ctx else ""
         else:
             safe_context = ""
+
+        # Step 0.5: If request is about current news/external research and no web context exists, run research pipeline
+        is_resume_prompt = any(w in safe_prompt.lower() for w in ["resume", "cv", "curriculum vitae", "1-page", "one page"])
+        is_math_notes = any(w in safe_prompt.lower() for w in ["multiplication", "cheat sheet", "tables 1 to 5"])
+        needs_web_research = (
+            not is_self_topic
+            and not is_resume_prompt
+            and not is_math_notes
+            and "<web_search_results" not in safe_context
+            and bool(re.search(r"\b(?:news|today|latest|current|recent|compare|comparison|developments|trends|breakthroughs)\b", safe_prompt, re.I))
+        )
+        if needs_web_research:
+            try:
+                from backend.research_pipeline import execute_research_sync
+                from backend.engine import build_web_search_context, extract_web_search_query
+                res_q = extract_web_search_query(safe_prompt)
+                notify("searching_web", f"Researching live information for '{res_q}'...")
+                res_hits, _ = execute_research_sync(
+                    res_q,
+                    user_prompt=safe_prompt,
+                    max_results=4,
+                    search_type="news" if "news" in safe_prompt.lower() else "auto",
+                    progress_callback=progress_callback,
+                )
+                if res_hits:
+                    notify("reading_sources", f"Reading and verifying {len(res_hits)} research sources with Trafilatura...")
+                    res_xml = build_web_search_context(res_hits, query=res_q)
+                    safe_context = f"\n=== VERIFIED RESEARCH INTELLIGENCE ===\n{res_xml}\n=== END RESEARCH INTELLIGENCE ===\n" + safe_context
+                    print(f"[PDFGenerator] Grounded document generation with {len(res_hits)} verified research sources.")
+            except Exception as r_err:
+                print(f"[PDFGenerator] Research pipeline notice: {r_err}")
 
         # Step 1: Generate Outline
         outline_system_prompt = (
@@ -1028,6 +1897,12 @@ def generate_pdf_from_prompt(
             "- For reports: Cover=true. Keep sections between 3 and 5. "
             "Always include an overview, 2-3 core analytical/technical sections, and a 'Conclusion'. "
             "Include a 'References' section ONLY if specific external reference sources or documents were provided in the user prompt/context.\n"
+            "- For research or news briefings with verified research intelligence: "
+            "Set cover=true, toc=true. Structure sections around the specific real stories and verified facts provided. "
+            "Always include an Executive Summary, 2-3 specific analytical sections for the verified stories/topics, a Strategic Outlook / Conclusion, and a 'References & Verified Sources' section listing the actual URLs from the research intelligence.\n"
+            "- For technical documents, study notes, or cheat sheets requesting code/implementations (e.g. Binary Search Tree in C): "
+            "Keep total sections strictly between 3 and 4: 'Architecture and Data Structures', 'Complete Implementation', 'Complexity Analysis', and 'Testing and Validation'. "
+            "Do NOT fragment functions across 10-15 redundant sections. The implementation section must house the complete, unified, runnable source code.\n"
             "- For Mark self-topic / limitations: When the document is about Mark or its limitations, set template='report', cover=true, toc=false. "
             "Base sections strictly on Mark's actual architecture and limitations (Local LLM, Context Window, Hardware VRAM, Offline Execution). "
             "Never introduce quantum computing or unrelated topics.\n"
@@ -1048,18 +1923,23 @@ def generate_pdf_from_prompt(
             {"role": "user", "content": outline_user_msg},
         ])
 
+        if cancel_requested.is_set():
+            raise GenerationCancelledError("Generation cancelled by user")
+
         raw_title = outline_data.get("title", "Document")
         title = clean_document_title(raw_title, safe_prompt)
         subtitle = outline_data.get("subtitle", "")
         template = outline_data.get("template", "report")
-        sections = outline_data.get("sections", [])
-        if not sections:
-            sections = [{"title": "Overview", "brief": safe_prompt}]
+        raw_sections = outline_data.get("sections", [])
+        outline_sections = normalize_outline_sections(raw_sections, fallback_prompt=safe_prompt)
+        total_secs = len(outline_sections)
 
         display_title = title
+        generation_state.display_title = title
+        generation_state.total_sections = total_secs
         storage.register_generating(artifact_id, display_title)
 
-        # Step 2: Generate Blocks for each section
+        # Step 2: Schedule and Draft each required section
         all_blocks: List[Dict[str, Any]] = []
         doc_warnings: List[str] = []
 
@@ -1070,134 +1950,28 @@ def generate_pdf_from_prompt(
             or "one page" in safe_prompt.lower()
         )
 
-        total_secs = len(sections)
-        for idx, sec in enumerate(sections, start=1):
-            sec_title = sec.get("title", f"Section {idx}")
-            sec_brief = sec.get("brief", "")
-            notify("drafting", f"Drafting section {idx} of {total_secs}: '{sec_title}'...")
-
-            is_mult_table = any(w in sec_title.lower() for w in ["multiplication", "table 1", "table 2", "table 3", "table 4", "table 5"])
-            if is_mult_table and not is_resume_doc:
-                num_match = re.search(r"\b([1-5])\b", sec_title)
-                n = int(num_match.group(1)) if num_match else idx
-                mult_rows = [[f"{n} × {i}", f"{n * i}"] for i in range(1, 11)]
-                sec_blocks = [
-                    {"type": "heading", "data": {"level": 2, "text": sec_title}},
-                    {"type": "paragraph", "data": {"text": f"Multiplication calculations for the number {n} from 1 through 10."}},
-                    {"type": "table", "data": {"headers": ["Expression", "Product"], "rows": mult_rows}},
-                ]
-                all_blocks.extend(sec_blocks)
-                continue
-
-            if is_resume_doc:
-                sec_prompt = (
-                    f"DOCUMENT TITLE: '{title}'\n"
-                    f"DOCUMENT TOPIC: Professional Resume for {title}\n"
-                    f"SECTION TITLE: '{sec_title}'\n"
-                    "DIRECTIVE: Stay strictly on this topic; do not mention subjects from other documents.\n\n"
-                    f"Candidate prompt and context:\n{safe_prompt}\n{safe_context}\n\n"
-                    "STRICT RESUME RULES:\n"
-                    "1. Factual grounding: Use ONLY facts explicitly provided above. Never invent employers, dates, metrics, or schools. "
-                    "Reuse company names and technologies from the user prompt EXACTLY as given.\n"
-                    "2. Missing facts: If something is missing (e.g. dates or locations), use a clearly marked placeholder like '[Add dates]' or omit it. Never fabricate numbers or metrics.\n"
-                    "3. No narrative paragraphs: Resume sections must NOT contain narrative paragraphs. No 'Key takeaway' callouts. No third-person text (do NOT write 'Alex is...', 'He leveraged...').\n"
-                    "4. Structured entries: For work experience, structure each job entry with:\n"
-                    "   - Subheading (level 3): Role | Company\n"
-                    "   - Paragraph: Dates | Location (or '[Add dates]')\n"
-                    "   - List of bullets: 2 to 4 short bullets, each starting with an active action verb (e.g., 'Architected...', 'Built...', 'Developed...').\n"
-                    "5. Skills / Education: Use concise bullet lists or category lines.\n"
-                    "6. Compact 1-Page constraint: Keep text concise and compact so the entire document strictly fits on 1 single page.\n\n"
-                    "Output valid JSON format:\n"
-                    "{\n"
-                    '  "blocks": [\n'
-                    '    {"type": "heading", "data": {"level": 2, "text": "Section Title"}},\n'
-                    '    {"type": "heading", "data": {"level": 3, "text": "Software Engineer | Company Name"}},\n'
-                    '    {"type": "paragraph", "data": {"text": "2021 – Present | San Francisco, CA"}},\n'
-                    '    {"type": "list", "data": {"ordered": false, "items": ["Designed scalable backend APIs", "Automated deployment pipelines"]}}\n'
-                    "  ]\n"
-                    "}\n"
-                )
-            else:
-                is_references_section = "reference" in sec_title.lower() or "sources" in sec_title.lower()
-                facts_text = f"\nTRUSTED SYSTEM FACTS (Ground your writing strictly in these facts):\n{mark_facts}\n" if is_self_topic else ""
-                sec_prompt = (
-                    f"DOCUMENT TITLE: '{title}'\n"
-                    f"DOCUMENT TOPIC: '{subtitle or title}'\n"
-                    f"SECTION TITLE: '{sec_title}' (Section {idx} of {total_secs})\n"
-                    f"SECTION BRIEF: {sec_brief}\n"
-                    "DIRECTIVE: Stay strictly on this topic; do not mention subjects from other documents.\n"
-                    f"{facts_text}"
-                    f"Available context: {safe_context or 'None'}\n\n"
-                    "REPORT DRAFTING RULES:\n"
-                    "1. Opening paragraph required: Every section MUST begin with an informative conceptual opening paragraph (60-100 words) introducing the core principles before any bullets, lists, or tables. No section may consist solely of a table or list.\n"
-                    "2. Variety & Comparison: For sections covering multiple technologies, architectures, or methods: provide BOTH descriptive bullet points AND a structured comparison table contrasting key trade-offs.\n"
-                    "3. Table Format: In tables, always provide 'headers' (array of column names) and 'rows' (array of row data arrays). Example: {'headers': ['Component', 'Mechanism', 'Advantage', 'Limitation'], 'rows': [['Primary Engine', 'Local Execution', 'Low Latency', 'Memory Bounds']]}.\n"
-                    "4. Drop the mandatory 'Key takeaway' line—do NOT include callout blocks labeled 'Key takeaway' or obvious summaries.\n"
-                    "5. Numerical accuracy: Do NOT state unverified benchmark numbers or precise figures unless they are widely established historical facts; otherwise say 'approximately', 'commonly cited', or describe trends qualitatively.\n"
-                    "6. Sources & References: "
-                    + (
-                        "If specific sources or citations were provided in the prompt/context, list them. If no verified sources were provided, output: 'No verified sources were provided' instead of naming standards or authors as if cited.\n"
-                        if is_references_section else
-                        "Do not fabricate citations.\n"
-                    )
-                    + "Generate valid JSON format:\n"
-                    "{\n"
-                    '  "blocks": [\n'
-                    '    {"type": "heading", "data": {"level": 2, "text": "Section Title"}},\n'
-                    '    {"type": "paragraph", "data": {"text": "Content..."}},\n'
-                    '    {"type": "list", "data": {"ordered": false, "items": ["Item 1", "Item 2"]}}\n'
-                    "  ]\n"
-                    "}\n"
-                )
-
-            sec_data = call_ollama_structured([
-                {"role": "system", "content": "You are Mark's Content Drafting Engine. Respond ONLY with valid raw JSON."},
-                {"role": "user", "content": sec_prompt},
-            ])
-
-            sec_blocks = sec_data.get("blocks", [])
-
-            # Post-check: validate topical coherence
-            is_coherent, shared_count, leaked = validate_section_topical_coherence(
-                sec_blocks,
-                doc_title=title,
-                doc_subtitle=subtitle or title,
-                sec_title=sec_title,
-                sec_brief=sec_brief,
-                is_self_topic=is_self_topic,
+        for sec in outline_sections:
+            if cancel_requested.is_set():
+                raise GenerationCancelledError("Generation cancelled by user")
+            notify(
+                "drafting",
+                f"Drafting section {sec.order} of {total_secs}: '{sec.clean_title}'...",
+                current_sec=sec.order,
+                total_secs=total_secs,
             )
-
-            if not is_coherent and sec_blocks:
-                print(f"[TopicalGuard] Warning: Section '{sec_title}' failed coherence (shared={shared_count}, leaked={leaked}). Retrying once...")
-                retry_user_msg = (
-                    f"CRITICAL CORRECTION: Your previous draft for section '{sec_title}' deviated from the document topic or leaked foreign concepts: {leaked}.\n"
-                    f"DOCUMENT TITLE: '{title}'\n"
-                    f"DOCUMENT TOPIC: '{subtitle or title}'\n"
-                    "DIRECTIVE: Stay strictly on this topic; do not mention subjects from other documents.\n"
-                    f"{facts_text}\n"
-                    + sec_prompt
-                )
-                sec_data_retry = call_ollama_structured([
-                    {"role": "system", "content": "You are Mark's Content Drafting Engine. Respond ONLY with valid raw JSON strictly adhering to the document topic."},
-                    {"role": "user", "content": retry_user_msg},
-                ])
-                sec_blocks_retry = sec_data_retry.get("blocks", [])
-                is_coherent_retry, shared_retry, leaked_retry = validate_section_topical_coherence(
-                    sec_blocks_retry,
-                    doc_title=title,
-                    doc_subtitle=subtitle or title,
-                    sec_title=sec_title,
-                    sec_brief=sec_brief,
-                    is_self_topic=is_self_topic,
-                )
-                if is_coherent_retry:
-                    sec_blocks = sec_blocks_retry
-                else:
-                    warn_msg = f"Section '{sec_title}' dropped due to topical incoherence (leaked terms: {leaked_retry}, shared terms: {shared_retry})."
-                    print(f"[TopicalGuard] {warn_msg}")
-                    doc_warnings.append(warn_msg)
-                    sec_blocks = []  # Drop section; do not insert canned text
-
+            sec_blocks, sec_warns = _draft_section_chunk(
+                sec=sec,
+                total_secs=total_secs,
+                title=title,
+                subtitle=subtitle,
+                safe_prompt=safe_prompt,
+                safe_context=safe_context,
+                mark_facts=mark_facts,
+                is_self_topic=is_self_topic,
+                is_resume_doc=is_resume_doc,
+            )
+            if sec_warns:
+                doc_warnings.extend(sec_warns)
             if sec_blocks:
                 all_blocks.extend(sec_blocks)
 
@@ -1211,8 +1985,259 @@ def generate_pdf_from_prompt(
             all_blocks = ensure_report_section_openings(all_blocks)
             all_blocks, stripped_figs = number_guard(all_blocks, safe_prompt, safe_context, is_resume=False)
 
+        # Global list repair across all blocks
+        final_clean_blocks = []
+        for b in all_blocks:
+            if isinstance(b, str):
+                b = {"type": "paragraph", "data": {"text": b}}
+            elif not isinstance(b, dict):
+                continue
+            if b.get("type") == "list":
+                rep, rep_w = repair_and_validate_list_block(b)
+                if rep is not None:
+                    final_clean_blocks.append(rep)
+                if rep_w:
+                    doc_warnings.extend(rep_w)
+            else:
+                final_clean_blocks.append(b)
+        all_blocks = final_clean_blocks
+
         if stripped_figs:
             print(f"[NumberGuard] Stripped unverified figures: {stripped_figs}")
+
+        # Step 2.6: Authoritative Outline Verification & Repair (Requirements 1, 2, 3, 4, 5)
+        outline_val = verify_document_outline(all_blocks, outline_sections)
+        if not outline_val.valid:
+            logger.warning(
+                f"[OutlineGuard] Document outline verification detected discrepancies: "
+                f"missing={len(outline_val.missing_sections)}, empty={len(outline_val.empty_sections)}, "
+                f"incomplete={len(outline_val.incomplete_sections)}, duplicates={len(outline_val.duplicated_sections)}. "
+                "Starting automated repair..."
+            )
+
+            # A. Deduplicate if needed
+            if outline_val.duplicated_sections:
+                all_blocks = deduplicate_sections(all_blocks, outline_sections)
+
+            # B. Repair missing, empty, or incomplete sections using original requirements
+            sections_to_repair = outline_val.missing_sections + outline_val.empty_sections + outline_val.incomplete_sections
+            for req_sec in sections_to_repair:
+                if cancel_requested.is_set():
+                    raise GenerationCancelledError("Generation cancelled by user")
+                notify(
+                    "drafting",
+                    f"Repairing defective section {req_sec.order} of {total_secs}: '{req_sec.clean_title}'...",
+                    current_sec=req_sec.order,
+                    total_secs=total_secs,
+                )
+                rep_blocks, rep_warns = _draft_section_chunk(
+                    sec=req_sec,
+                    total_secs=total_secs,
+                    title=title,
+                    subtitle=subtitle,
+                    safe_prompt=safe_prompt,
+                    safe_context=safe_context,
+                    mark_facts=mark_facts,
+                    is_self_topic=is_self_topic,
+                    is_resume_doc=is_resume_doc,
+                    is_repair_attempt=True,
+                )
+                if rep_warns:
+                    doc_warnings.extend(rep_warns)
+                if rep_blocks:
+                    all_blocks = insert_or_replace_section_in_order(
+                        all_blocks, req_sec, rep_blocks, outline_sections
+                    )
+
+            # C. Revalidate the complete document after repair
+            reval = verify_document_outline(all_blocks, outline_sections)
+            if not reval.valid:
+                failed_names = [s.title for s in (reval.missing_sections + reval.empty_sections + reval.incomplete_sections)]
+                err_msg = (
+                    f"Document outline repair failed. Required outline section(s) missing, empty, or incomplete: "
+                    f"{', '.join(failed_names)}"
+                )
+                logger.error(f"[OutlineGuard] {err_msg}")
+                storage.mark_failed(artifact_id, err_msg)
+                raise QualityInspectionError(err_msg)
+
+        # Step 2.7: Automated Content Completion & Repair (Code & Solutions)
+        # Check if code was promised by the user request/title, but missing from generated blocks
+        code_promised = bool(re.search(
+            r"\b(?:code|implementations?|c program|c code|python code|java code|cpp code|syntax reference|algorithms and c|c implementation)\b",
+            f"{safe_prompt} {title}",
+            re.IGNORECASE,
+        ))
+        has_substantive_code = any(
+            isinstance(b, dict) and b.get("type") == "code" and len(b.get("data", {}).get("code", "").strip()) >= 20
+            for b in all_blocks
+        )
+        if code_promised and not has_substantive_code:
+            if cancel_requested.is_set():
+                raise GenerationCancelledError("Generation cancelled by user")
+            logger.info("[QualityGuard] Document promised code but none was generated. Synthesizing required implementation...")
+            notify("drafting", "Synthesizing requested code implementations...")
+            lang_match = re.search(r"\b(c|python|java|cpp|c\+\+|javascript|typescript|sql|rust|go)\b", safe_prompt, re.IGNORECASE)
+            target_lang = lang_match.group(1).lower() if lang_match else "c"
+            if target_lang == "c++":
+                target_lang = "cpp"
+
+            synth_prompt = (
+                f"DOCUMENT TITLE: '{title}'\n"
+                f"USER PROMPT: '{safe_prompt}'\n"
+                f"TASK: Provide complete, runnable, substantive code implementations in {target_lang} for this document.\n"
+                "Include functions with realistic algorithms, memory allocation, comments, and traversal.\n"
+                "Output ONLY a raw JSON with blocks:\n"
+                '{\n'
+                '  "blocks": [\n'
+                f'    {{"type": "heading", "data": {{"level": 2, "text": "{title}: Implementation Reference"}}}},\n'
+                f'    {{"type": "paragraph", "data": {{"text": "The following complete implementation demonstrates the core operations and memory handling in {target_lang}:"}}}},\n'
+                f'    {{"type": "code", "data": {{"language": "{target_lang}", "code": "/* complete runnable code */"}}}}\n'
+                '  ]\n'
+                '}'
+            )
+            synth_data = call_ollama_structured([
+                {"role": "system", "content": "You are Mark's Technical Programming Engine. Output valid raw JSON containing runnable code blocks."},
+                {"role": "user", "content": synth_prompt},
+            ])
+            for sb in synth_data.get("blocks", []):
+                if isinstance(sb, dict):
+                    all_blocks.append(sb)
+
+        # Check if worked solutions / practice questions were promised but missing
+        solutions_promised = bool(re.search(
+            r"\b(?:practice questions?\s+(?:and|with)\s+solutions?|problems?\s+(?:and|with)\s+solutions?|worked\s+examples?)\b",
+            safe_prompt,
+            re.IGNORECASE,
+        ))
+        has_solutions = any(
+            isinstance(b, dict) and (
+                b.get("type") == "code"
+                or (b.get("type") in ("paragraph", "list") and ("solution" in str(b.get("data", {})).lower() or "explanation" in str(b.get("data", {})).lower()))
+            )
+            for b in all_blocks
+        )
+        if solutions_promised and not has_solutions:
+            if cancel_requested.is_set():
+                raise GenerationCancelledError("Generation cancelled by user")
+            logger.info("[QualityGuard] Document promised solutions but none was generated. Synthesizing worked solutions...")
+            notify("drafting", "Synthesizing practice problem solutions...")
+            synth_sol_prompt = (
+                f"DOCUMENT TITLE: '{title}'\n"
+                f"USER PROMPT: '{safe_prompt}'\n"
+                "TASK: Provide worked practice problems with complete solutions, code, and explanations.\n"
+                "Output ONLY raw JSON format:\n"
+                '{\n'
+                '  "blocks": [\n'
+                '    {"type": "heading", "data": {"level": 2, "text": "Practice Problems and Worked Solutions"}},\n'
+                '    {"type": "paragraph", "data": {"text": "Problem 1: ... Solution & Explanation: ..."}}\n'
+                '  ]\n'
+                '}'
+            )
+            synth_sol_data = call_ollama_structured([
+                {"role": "system", "content": "You are Mark's Content Drafting Engine. Output valid raw JSON with worked solutions."},
+                {"role": "user", "content": synth_sol_prompt},
+            ])
+            for sb in synth_sol_data.get("blocks", []):
+                if isinstance(sb, dict):
+                    all_blocks.append(sb)
+
+        # Step 2.8: Pre-render comprehensive content quality validation & safe recovery
+        is_valid_content, val_errors, val_warnings = validate_content_blocks(
+            all_blocks,
+            prompt=safe_prompt,
+            title=title,
+            subtitle=subtitle,
+            planned_sections=outline_sections,
+            is_resume=is_resume_doc,
+        )
+
+        if not is_valid_content:
+            logger.warning(
+                f"[QualityGuard] Pre-render validation found {len(val_errors)} defects: {val_errors[:3]}. "
+                "Initiating safe targeted repair..."
+            )
+            notify("drafting", "Recovering defective content and verifying technical integrity...")
+
+            # 1. Identify defective sections by section_id or block index
+            defective_sec_ids: Set[str] = set()
+            for err in val_errors:
+                sec_match = re.search(r"\(id:\s*([a-zA-Z0-9_-]+)\)", err)
+                if sec_match:
+                    defective_sec_ids.add(sec_match.group(1))
+                else:
+                    blk_idx_match = re.search(r"\bBlock\s+(\d+)\b", err)
+                    if blk_idx_match:
+                        b_idx = int(blk_idx_match.group(1)) - 1
+                        if 0 <= b_idx < len(all_blocks):
+                            b_sec = all_blocks[b_idx].get("section_id") or all_blocks[b_idx].get("data", {}).get("section_id")
+                            if b_sec:
+                                defective_sec_ids.add(str(b_sec))
+
+            # 2. Repair defective sections using original requirements and error feedback
+            for sec_obj in outline_sections:
+                if sec_obj.id in defective_sec_ids:
+                    if cancel_requested.is_set():
+                        raise GenerationCancelledError("Generation cancelled by user")
+                    logger.info(f"[QualityGuard] Safely repairing section '{sec_obj.title}' (id: {sec_obj.id})...")
+                    rep_blocks, rep_warns = _draft_section_chunk(
+                        sec=sec_obj,
+                        total_secs=total_secs,
+                        title=title,
+                        subtitle=subtitle,
+                        safe_prompt=safe_prompt,
+                        safe_context=safe_context,
+                        mark_facts=mark_facts,
+                        is_self_topic=is_self_topic,
+                        is_resume_doc=is_resume_doc,
+                        is_repair_attempt=True,
+                    )
+                    if rep_warns:
+                        doc_warnings.extend(rep_warns)
+                    if rep_blocks:
+                        all_blocks = insert_or_replace_section_in_order(
+                            all_blocks, sec_obj, rep_blocks, outline_sections
+                        )
+
+            # 3. Check if comparison/complexity tables are still missing but promised
+            if any("comparison/complexity table" in err.lower() for err in val_errors):
+                if cancel_requested.is_set():
+                    raise GenerationCancelledError("Generation cancelled by user")
+                logger.info("[QualityGuard] Synthesizing missing requested comparison/complexity table...")
+                table_synth_prompt = (
+                    f"DOCUMENT TITLE: '{title}'\n"
+                    f"USER PROMPT: '{safe_prompt}'\n"
+                    "TASK: Generate a structured technical comparison or complexity table for this topic.\n"
+                    "Output ONLY valid raw JSON format:\n"
+                    "{\n"
+                    '  "blocks": [\n'
+                    '    {"type": "table", "data": {"headers": ["Operation / Concept", "Time Complexity", "Space Complexity", "Description"], "rows": [["Enqueue", "O(1)", "O(1)", "Inserts at rear"], ["Dequeue", "O(1)", "O(1)", "Removes from front"]]}}\n'
+                    "  ]\n"
+                    "}\n"
+                )
+                tbl_data = call_ollama_structured([
+                    {"role": "system", "content": "You are Mark's Technical Analysis Engine. Output raw JSON table."},
+                    {"role": "user", "content": table_synth_prompt},
+                ])
+                for tb in tbl_data.get("blocks", []):
+                    if isinstance(tb, dict) and tb.get("type") == "table":
+                        all_blocks.append(tb)
+
+            # 4. Revalidate the entire document after recovery
+            is_valid_content, val_errors, val_warnings = validate_content_blocks(
+                all_blocks,
+                prompt=safe_prompt,
+                title=title,
+                subtitle=subtitle,
+                planned_sections=outline_sections,
+                is_resume=is_resume_doc,
+            )
+
+            if not is_valid_content:
+                err_summary = "; ".join(val_errors)
+                logger.error(f"[QualityValidator] Document quality validation failed after repair: {err_summary}")
+                storage.mark_failed(artifact_id, f"Document quality validation failed: {err_summary}")
+                raise QualityInspectionError(f"Document content quality validation failed: {err_summary}")
 
         # Step 3: Assemble into full DocumentModel
         raw_doc = {
@@ -1253,24 +2278,23 @@ def generate_pdf_from_prompt(
 
         doc_model = validate_and_normalize_document(raw_doc)
 
-        # Step 4: Render in subprocess with hard timeout
-        notify("rendering", "Rendering PDF layout via isolated ReportLab subprocess...")
-        render_res = render(doc_model, timeout=RENDER_TIMEOUT_SECONDS)
+        if cancel_requested.is_set():
+            raise GenerationCancelledError("Generation cancelled by user")
 
-        # 4. TOC: omit it automatically for documents under 5 pages unless the user explicitly asks for a TOC.
-        if raw_doc["toc"] and not user_explicit_toc and render_res.page_count < 5:
-            raw_doc["toc"] = False
-            doc_model = validate_and_normalize_document(raw_doc)
-            render_res = render(doc_model, timeout=RENDER_TIMEOUT_SECONDS)
+        # Step 4: Render in WeasyPrint master engine (with automatic fallback to ReportLab)
+        pdf_bytes, page_count, render_warnings = _render_document_to_pdf(
+            doc_model=doc_model,
+            prompt_or_instruction=safe_prompt,
+            artifact_id=artifact_id,
+            notify=notify,
+        )
 
-        if not render_res.success:
-            err_msg = f"Rendering failed: {render_res.error_message or render_res.error_code}"
-            storage.mark_failed(artifact_id, err_msg)
-            raise RuntimeError(err_msg)
+        if cancel_requested.is_set():
+            raise GenerationCancelledError("Generation cancelled by user")
 
         # Step 5: Validate with PyPDF
         notify("validating", "Validating PDF binary structure, text extractability, and page metrics...")
-        val_res = validate_pdf(render_res.pdf_bytes, doc_model, expected_page_count=render_res.page_count)
+        val_res = validate_pdf(pdf_bytes, doc_model, expected_page_count=page_count)
 
         if not val_res.valid:
             err_msg = f"PDF validation failed: {'; '.join(val_res.errors)}"
@@ -1280,11 +2304,19 @@ def generate_pdf_from_prompt(
         # Step 6: Commit to storage registry
         final_record = storage.commit_ready_artifact(
             artifact_id=artifact_id,
-            pdf_bytes=render_res.pdf_bytes,
+            pdf_bytes=pdf_bytes,
             source_doc=doc_model,
-            page_count=render_res.page_count,
-            warnings=render_res.warnings + val_res.warnings + doc_warnings,
+            page_count=page_count,
+            warnings=render_warnings + val_res.warnings + doc_warnings,
         )
+
+        # Also write clean copy to DEFAULT_EXPORT_DIR
+        try:
+            DEFAULT_EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+            export_target = DEFAULT_EXPORT_DIR / final_record.display_name
+            export_target.write_bytes(pdf_bytes)
+        except Exception as exp_err:
+            logger.debug(f"Export copy skipped: {exp_err}")
 
         notify("ready", f"Document ready: '{final_record.display_name}' ({final_record.page_count} pages)")
         is_ambiguous_tables = bool(re.search(r"\btables?\s*(?:1\s*(?:to|-|through)\s*5|\bnumbered\s*1)", safe_prompt, re.I) and not re.search(r"\bmultiplication\b", safe_prompt, re.I))
@@ -1292,10 +2324,18 @@ def generate_pdf_from_prompt(
             summary_msg = f"Right away, sir. Assuming multiplication reference tables 1 through 5, I have prepared your document **{final_record.display_name}** ({final_record.page_count} page{'s' if final_record.page_count != 1 else ''}, {round(final_record.size_bytes / 1024, 1)} KB). It is validated and ready for download."
         else:
             summary_msg = f"Right away, sir. I have prepared your document **{final_record.display_name}** ({final_record.page_count} page{'s' if final_record.page_count != 1 else ''}, {round(final_record.size_bytes / 1024, 1)} KB). It is validated and ready for download."
+
+        generation_state.finish_generation(final_record.to_dict(), summary_msg)
         return final_record, summary_msg
 
+    except GenerationCancelledError as canc:
+        logger.info(f"[PDFGenerator] Generation {artifact_id} cancelled: {canc}")
+        storage.discard_job(artifact_id)
+        generation_state.cancel_generation("Generation aborted by user")
+        raise
     except Exception as exc:
         storage.mark_failed(artifact_id, str(exc))
+        generation_state.fail_generation(str(exc))
         raise
     finally:
         _generation_lock.release()
@@ -1311,7 +2351,8 @@ def revise_pdf_from_prompt(
     Revises an existing PDF document by loading its stored JSON source,
     applying requested modifications via Ollama, and saving as version N+1.
     """
-    def notify(stage: str, msg: str):
+    def notify(stage: str, msg: str, current_sec: Optional[int] = None, total_secs: Optional[int] = None):
+        generation_state.update_progress(stage, msg, current_sec=current_sec, total_secs=total_secs)
         if progress_callback:
             progress_callback(stage, msg)
 
@@ -1326,14 +2367,25 @@ def revise_pdf_from_prompt(
         distinct_titles = {r.display_name: r for r in ready_recent}
         if len(distinct_titles) > 1:
             # Check if instruction references a specific title or unique keywords
+            norm_inst = re.sub(r"[_\-\.]+", " ", instruction.lower()).strip()
+            GENERIC_DOC_STOPWORDS = {
+                "document", "report", "overview", "guide", "cheat", "sheet",
+                "pdf", "notes", "paper", "the", "this", "that", "my", "our",
+                "existing", "previous", "prior", "last", "version",
+                "of", "in", "on", "for", "to", "with", "and", "or", "a", "an", "is", "are",
+            }
             matched = []
             for r in ready_recent:
                 stem = r.display_name.lower().replace(".pdf", "")
-                if stem in instruction.lower():
+                norm_stem = re.sub(r"[_\-\.]+", " ", stem).strip()
+                if norm_stem in norm_inst or stem in instruction.lower():
                     matched.append(r)
                 else:
-                    keywords = [w for w in re.findall(r"[a-z0-9]+", stem) if len(w) >= 4 and w not in {"document", "report", "overview", "guide"}]
-                    if any(w in instruction.lower() for w in keywords):
+                    keywords = [
+                        w for w in re.findall(r"[a-z0-9]+", norm_stem)
+                        if w not in GENERIC_DOC_STOPWORDS and (len(w) >= 2 or w in {"c"})
+                    ]
+                    if any(re.search(r"\b" + re.escape(w) + r"\b", norm_inst) for w in keywords):
                         matched.append(r)
 
             # If not disambiguated by instruction alone, check conversation context in reverse (most recent turn first)
@@ -1384,10 +2436,15 @@ def revise_pdf_from_prompt(
     if not _generation_lock.acquire(blocking=False):
         raise GenerationBusyError("Mark is currently generating another document on GPU. Please wait a moment.")
 
+    cancel_requested.clear()
     new_artifact_id = str(uuid.uuid4())
     display_title = target_rec.display_name
+    generation_state.start_generation(new_artifact_id, display_title, prompt=instruction)
 
     try:
+        if cancel_requested.is_set():
+            raise GenerationCancelledError("Generation cancelled by user")
+
         notify("planning", f"Applying requested revisions to version {parent_version} of '{target_rec.display_name}'...")
         storage.register_generating(
             new_artifact_id,
@@ -1427,14 +2484,23 @@ def revise_pdf_from_prompt(
             f"ORIGINAL DOCUMENT JSON:\n{json.dumps(source_json, indent=2)[:3500]}"
         )
 
+        if cancel_requested.is_set():
+            raise GenerationCancelledError("Generation cancelled by user")
+
         revised_data = call_ollama_structured([
             {"role": "system", "content": revise_system_prompt},
             {"role": "user", "content": user_content},
         ])
 
+        if cancel_requested.is_set():
+            raise GenerationCancelledError("Generation cancelled by user")
+
         rev_blocks = revised_data.get("blocks", [])
         rev_blocks = strip_bracketed_labels(rev_blocks)
         if is_resume_rev:
+            if not isinstance(revised_data.get("style"), dict):
+                revised_data["style"] = {}
+            revised_data["style"]["template"] = "resume"
             rev_blocks = normalize_resume_blocks(rev_blocks, instruction)
             rev_blocks = placeholder_guard(rev_blocks, instruction)
             rev_blocks, _ = number_guard(rev_blocks, instruction, is_resume=True)
@@ -1445,23 +2511,22 @@ def revise_pdf_from_prompt(
 
         doc_model = validate_and_normalize_document(revised_data)
 
-        notify("rendering", f"Rendering revised PDF (v{parent_version + 1})...")
-        render_res = render(doc_model, timeout=RENDER_TIMEOUT_SECONDS)
+        if cancel_requested.is_set():
+            raise GenerationCancelledError("Generation cancelled by user")
 
-        # 4. TOC: omit it automatically for documents under 5 pages unless explicitly requested
-        rev_explicit_toc = bool(re.search(r"\b(?:toc|table\s+of\s+contents)\b", instruction, re.IGNORECASE))
-        if doc_model.toc and not rev_explicit_toc and render_res.page_count < 5:
-            revised_data["toc"] = False
-            doc_model = validate_and_normalize_document(revised_data)
-            render_res = render(doc_model, timeout=RENDER_TIMEOUT_SECONDS)
+        # Step 4: Render revised PDF in WeasyPrint (with automatic fallback to ReportLab)
+        pdf_bytes, page_count, render_warnings = _render_document_to_pdf(
+            doc_model=doc_model,
+            prompt_or_instruction=instruction,
+            artifact_id=new_artifact_id,
+            notify=notify,
+        )
 
-        if not render_res.success:
-            err_msg = f"Revision render failed: {render_res.error_message or render_res.error_code}"
-            storage.mark_failed(new_artifact_id, err_msg)
-            raise RuntimeError(err_msg)
+        if cancel_requested.is_set():
+            raise GenerationCancelledError("Generation cancelled by user")
 
         notify("validating", "Validating revised PDF structure...")
-        val_res = validate_pdf(render_res.pdf_bytes, doc_model, expected_page_count=render_res.page_count)
+        val_res = validate_pdf(pdf_bytes, doc_model, expected_page_count=page_count)
 
         if not val_res.valid:
             err_msg = f"Revision validation failed: {'; '.join(val_res.errors)}"
@@ -1470,18 +2535,33 @@ def revise_pdf_from_prompt(
 
         final_record = storage.commit_ready_artifact(
             artifact_id=new_artifact_id,
-            pdf_bytes=render_res.pdf_bytes,
+            pdf_bytes=pdf_bytes,
             source_doc=doc_model,
-            page_count=render_res.page_count,
-            warnings=render_res.warnings + val_res.warnings,
+            page_count=page_count,
+            warnings=render_warnings + val_res.warnings,
         )
+
+        # Also write clean copy to DEFAULT_EXPORT_DIR
+        try:
+            DEFAULT_EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+            export_target = DEFAULT_EXPORT_DIR / final_record.display_name
+            export_target.write_bytes(pdf_bytes)
+        except Exception as exp_err:
+            logger.debug(f"Export copy skipped: {exp_err}")
 
         notify("ready", f"Revision complete: '{final_record.display_name}' (v{final_record.version})")
         summary_msg = f"Right away, sir. I have revised your document. Version {final_record.version} of **{final_record.display_name}** ({final_record.page_count} pages) is now ready. Version {parent_version} remains available."
+        generation_state.finish_generation(final_record.to_dict(), summary_msg)
         return final_record, summary_msg
 
+    except GenerationCancelledError as canc:
+        logger.info(f"[PDFGenerator] Revision {new_artifact_id} cancelled: {canc}")
+        storage.discard_job(new_artifact_id)
+        generation_state.cancel_generation("Generation aborted by user")
+        raise
     except Exception as exc:
         storage.mark_failed(new_artifact_id, str(exc))
+        generation_state.fail_generation(str(exc))
         raise
     finally:
         _generation_lock.release()
