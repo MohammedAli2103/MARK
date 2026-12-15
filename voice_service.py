@@ -454,16 +454,18 @@ class VoiceService:
             print(f"[VoiceService] Note: openWakeWord init fallback: {exc}")
             self._oww_model = None
 
-        # 2. Initialize Whisper tiny.en for ultra-fast acoustic wake spotting (~85ms on CUDA)
+        # 2. Initialize Whisper tiny.en for low-latency acoustic wake spotting (defaults to CPU int8 to preserve GPU VRAM)
         if self.wake_transcribe_fn is None:
             try:
                 from faster_whisper import WhisperModel
+                wake_dev_pref = os.environ.get("MARK_WAKE_DEVICE", "cpu").strip().lower()
                 cuda_avail = False
-                try:
-                    import ctranslate2
-                    cuda_avail = (ctranslate2.get_cuda_device_count() > 0)
-                except Exception:
-                    pass
+                if wake_dev_pref in ("cuda", "auto"):
+                    try:
+                        import ctranslate2
+                        cuda_avail = (ctranslate2.get_cuda_device_count() > 0)
+                    except Exception:
+                        pass
                 device = "cuda" if cuda_avail else "cpu"
                 compute_type = "float16" if cuda_avail else "int8"
                 print(f"[VoiceService] Loading Whisper tiny.en ({device}, {compute_type}) for low-latency acoustic wake spotting...")

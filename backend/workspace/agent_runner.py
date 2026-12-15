@@ -228,7 +228,7 @@ class WorkspaceAgentRunner:
             else:
                 workspace_process_manager.emit_event(workspace_id, "agent_step", evt)
 
-        cap_ok, cap_reason = resource_monitor.check_capacity()
+        cap_ok, cap_reason = resource_monitor.check_capacity(auto_reclaim=True)
         if not cap_ok:
             msg = build_user_facing_error("RESOURCE_EXHAUSTION", cap_reason)
             runtime_task_tracker.fail_task(run_id, "RESOURCE_EXHAUSTION", cap_reason)

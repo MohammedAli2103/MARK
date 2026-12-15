@@ -3,6 +3,7 @@ Backend Stability, Task Isolation, Resource Guard & Context Exhaustion Protectio
 """
 
 from backend.stability.runtime_manager import (
+    MemoryPressureLevel,
     TaskLifecycleState,
     TaskRecord,
     ResourceMonitor,
@@ -14,6 +15,7 @@ from backend.stability.runtime_manager import (
 )
 
 __all__ = [
+    "MemoryPressureLevel",
     "TaskLifecycleState",
     "TaskRecord",
     "ResourceMonitor",

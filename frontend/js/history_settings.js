@@ -84,14 +84,68 @@
     root.innerHTML = `<div class="card muted">Loading Settings…</div>`;
 
     try {
-      const [sRes, mRes] = await Promise.all([
+      const [sRes, mRes, memDiag] = await Promise.all([
         get('/api/settings'),
         get('/api/memory'),
+        get('/api/system/memory').catch(() => null),
       ]);
       const st = sRes.settings || {};
       const perms = st.permissions || {};
       const integ = st.integrations || {};
       const memories = mRes.memories || [];
+
+      const renderMemDiagHtml = (d) => {
+        if (!d || !d.ram) return '<div class="muted">Memory diagnostics unavailable.</div>';
+        const r = d.ram || {};
+        const g = d.gpu || {};
+        const o = d.ollama || {};
+        const mb = d.mark_backend || {};
+        const th = d.thresholds || {};
+        const lvl = String(d.pressure_level || 'normal').toLowerCase();
+        const badgeCls = lvl === 'critical' ? 'badge-red' : (lvl === 'warning' ? 'badge-amber' : 'badge-green');
+        const vramStr = (g.vram_total_mb != null)
+          ? `${g.vram_used_mb} MB / ${g.vram_total_mb} MB (${g.vram_free_mb} MB free)`
+          : 'Unavailable';
+        const loadedList = (o.loaded_models || []).map(x => x.name || x.model).filter(Boolean).join(', ') || 'None loaded';
+        return `
+          <div class="row-wrap" style="justify-content:space-between;margin-bottom:10px">
+            <span class="badge ${badgeCls}">${esc(lvl.toUpperCase())}${d.lightweight_mode ? ' · LIGHTWEIGHT MODE' : ''}</span>
+            <span class="muted" style="font-size:12px">${esc(d.status_message || '')}</span>
+          </div>
+          <div class="grid-3" style="gap:10px">
+            <div class="card card-elevated" style="padding:10px">
+              <div class="muted" style="font-size:11.5px">System RAM</div>
+              <div><strong>${esc(String(r.used_gb))} GB</strong> used / ${esc(String(r.total_gb))} GB total</div>
+              <div style="font:500 12px var(--mono);margin-top:3px">Available: ${esc(String(r.available_mb))} MB (${esc(String(r.percent))}%)</div>
+            </div>
+            <div class="card card-elevated" style="padding:10px">
+              <div class="muted" style="font-size:11.5px">GPU VRAM (${esc(g.name || 'GPU')})</div>
+              <div><strong>${esc(vramStr)}</strong></div>
+              <div style="font:500 12px var(--mono);margin-top:3px">Util: ${g.vram_percent != null ? esc(String(g.vram_percent)) + '%' : 'N/A'}</div>
+            </div>
+            <div class="card card-elevated" style="padding:10px">
+              <div class="muted" style="font-size:11.5px">Process Memory</div>
+              <div>Ollama: <strong>${esc(String(o.process_ram_mb || 0))} MB</strong></div>
+              <div>Mark Backend: <strong>${esc(String(mb.process_ram_mb || 0))} MB</strong></div>
+            </div>
+            <div class="card card-elevated" style="padding:10px">
+              <div class="muted" style="font-size:11.5px">Active LLM &amp; Status</div>
+              <div>Model: <strong>${esc(o.active_model || 'qwen3.5:4b')}</strong></div>
+              <div style="font:500 12px var(--mono);margin-top:3px">Status: ${esc(o.model_loading_status || 'unknown')} (${esc(loadedList)})</div>
+            </div>
+            <div class="card card-elevated" style="padding:10px">
+              <div class="muted" style="font-size:11.5px">Warning Threshold</div>
+              <div><strong>&lt; ${esc(String(th.warning_free_ram_mb))} MB</strong> free</div>
+              <div style="font:500 12px var(--mono);margin-top:3px">or &ge; ${esc(String(th.warning_ram_percent))}% used</div>
+            </div>
+            <div class="card card-elevated" style="padding:10px">
+              <div class="muted" style="font-size:11.5px">Critical Threshold</div>
+              <div><strong>&lt; ${esc(String(th.critical_free_ram_mb))} MB</strong> free</div>
+              <div style="font:500 12px var(--mono);margin-top:3px">or &ge; ${esc(String(th.critical_ram_percent))}% used</div>
+            </div>
+          </div>
+        `;
+      };
 
       root.innerHTML = `
         <div class="stack">
@@ -144,6 +198,18 @@
                 <button type="button" class="btn btn-secondary" id="goModelsBtn">Manage AI Models</button>
               </div>
             </div>
+          </div>
+
+          <!-- Memory & Resource Diagnostics -->
+          <div class="card" id="memDiagnosticsCard">
+            <div class="card-head">
+              <h3>Memory &amp; Resource Diagnostics</h3>
+              <div class="row-wrap">
+                <button type="button" class="btn btn-sm" id="refreshMemDiagBtn">Refresh</button>
+                <button type="button" class="btn btn-sm btn-primary" id="freeMemDiagBtn">Free RAM &amp; Unload Models</button>
+              </div>
+            </div>
+            <div id="memDiagBody">${renderMemDiagHtml(memDiag)}</div>
           </div>
 
           <!-- Automation Permissions -->
@@ -227,6 +293,20 @@
       });
 
       document.getElementById('goModelsBtn')?.addEventListener('click', () => window.MarkShell.navigate('models'));
+
+      document.getElementById('refreshMemDiagBtn')?.addEventListener('click', async () => {
+        const fresh = await get('/api/system/memory');
+        const body = document.getElementById('memDiagBody');
+        if (body) body.innerHTML = renderMemDiagHtml(fresh);
+        toast('Memory diagnostics refreshed.', 'info');
+      });
+
+      document.getElementById('freeMemDiagBtn')?.addEventListener('click', async () => {
+        const res = await post('/api/system/memory/free', { aggressive: true, unload_ollama: true });
+        const body = document.getElementById('memDiagBody');
+        if (body && res.diagnostics) body.innerHTML = renderMemDiagHtml(res.diagnostics);
+        toast(`Memory cleanup complete (freed ${res.freed_ram_mb} MB RAM).`, 'success');
+      });
 
       document.getElementById('savePermsBtn')?.addEventListener('click', async () => {
         const values = {};

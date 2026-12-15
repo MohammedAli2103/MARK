@@ -348,6 +348,27 @@ def get_whisper_model():
     return _whisper_model
 
 
+def unload_whisper_model() -> bool:
+    """Releases main Whisper STT model from RAM/VRAM; reloads lazily on next voice request."""
+    global _whisper_model
+    unloaded = False
+    with _whisper_lock:
+        if _whisper_model is not None:
+            _whisper_model = None
+            unloaded = True
+    if unloaded:
+        import gc
+        gc.collect()
+        try:
+            import sys
+            torch_mod = sys.modules.get("torch")
+            if torch_mod is not None and getattr(torch_mod, "cuda", None) and torch_mod.cuda.is_available():
+                torch_mod.cuda.empty_cache()
+        except Exception:
+            pass
+    return unloaded
+
+
 def internal_transcribe(audio_input, beam_size=1):
     model = get_whisper_model()
     try:
@@ -399,6 +420,8 @@ def commit_conversation_turn(user_msg: str, assistant_reply: str):
     with _conversation_lock:
         _conversation_history.append({"role": "user", "content": user_msg})
         _conversation_history.append({"role": "assistant", "content": assistant_reply})
+        if len(_conversation_history) > 60:
+            _conversation_history = _conversation_history[-60:]
     conversation_manager.append_turn("user", user_msg)
     conversation_manager.append_turn("assistant", assistant_reply)
 
@@ -432,36 +455,40 @@ def internal_chat(
     lifecycle.transition_to(LifecycleStage.CONTEXT_ASSEMBLED, note="Context and history assembled.")
 
     # Route request via intelligent model router (is_voice ONLY True for real voice, NEVER for web chat streaming)
+    mem_state = resource_monitor.assess_memory()
+    is_lightweight_mem = bool(mem_state.get("lightweight_mode", False))
     route_dec = model_router.route(message, is_voice=is_voice, stream=should_stream)
     effective_model = route_dec.model
     effective_options = dict(route_dec.options)
 
-    # MROCE: Task-aware dynamic output budgeting
+    # MROCE: Task-aware dynamic output budgeting (respects RAM/VRAM constraints)
     task_cat = output_budgeter.map_task_type(getattr(route_dec, "task_type", "general_chat"), is_voice=is_voice)
     token_budget = output_budgeter.calculate_budget(
         task_category=task_cat,
         performance_mode=model_router.current_mode,
         vram_constrained=not model_router._check_experimental_vram_safety(),
+        lightweight_mode=is_lightweight_mem,
     )
     effective_options["num_predict"] = num_predict_override if num_predict_override is not None else token_budget.num_predict
     effective_options["num_ctx"] = token_budget.num_ctx
-    effective_think = route_dec.think if think_override is None else bool(think_override)
+    effective_think = False if is_lightweight_mem else (route_dec.think if think_override is None else bool(think_override))
 
     # Build prompt messages with task prefix conditioning
     sys_content = SYSTEM_PROMPT
     if route_dec.system_prompt_prefix:
         sys_content = f"{route_dec.system_prompt_prefix}\n\n{SYSTEM_PROMPT}"
 
-    # Inject learned quality guidelines from MSIE memory if available
-    try:
-        quality_guidelines = msie_orchestrator.get_prompt_injection_guidelines(message, getattr(route_dec, "task_type", None))
-        if quality_guidelines:
-            sys_content = f"{sys_content}\n{quality_guidelines}"
-    except Exception as _msie_err:
-        pass
+    # Inject learned quality guidelines from MSIE memory if available (skip when under memory pressure)
+    if not is_lightweight_mem:
+        try:
+            quality_guidelines = msie_orchestrator.get_prompt_injection_guidelines(message, getattr(route_dec, "task_type", None))
+            if quality_guidelines:
+                sys_content = f"{sys_content}\n{quality_guidelines}"
+        except Exception as _msie_err:
+            pass
 
     # Build token-aware context messages with project memory and dynamic budgeting
-    project_ctx = project_memory.format_project_context(max_tokens=1500)
+    project_ctx = project_memory.format_project_context(max_tokens=400 if is_lightweight_mem else 1200)
     messages, budget_meta = conversation_manager.build_context_messages(
         system_prompt=sys_content,
         current_user_message=message,
@@ -2353,7 +2380,7 @@ class MarkHandler(BaseHTTPRequestHandler):
                 # Agentic Orchestrator path for Research / Planning / Multi-Step Execution
                 if orch_decision is not None and orch_decision.route != WorkflowRoute.DIRECT_RESPONSE:
                     task_rec = runtime_task_tracker.start_task(orch_decision.task_class.value, task_id=response_id)
-                    cap_ok, cap_reason = resource_monitor.check_capacity()
+                    cap_ok, cap_reason = resource_monitor.check_capacity(auto_reclaim=True)
                     if not cap_ok:
                         runtime_task_tracker.fail_task(task_rec.task_id, "RESOURCE_EXHAUSTION", cap_reason)
                         err_msg = build_user_facing_error("RESOURCE_EXHAUSTION", cap_reason)
@@ -2514,6 +2541,19 @@ class MarkHandler(BaseHTTPRequestHandler):
                     direct_num_predict = 3072
 
                 trace.t_execution_start = time.perf_counter()
+                mem_snap = resource_monitor.assess_memory()
+                if mem_snap.get("level") == "critical" and not mem_snap.get("can_run_lightweight", True):
+                    reclaim_out = resource_monitor.reclaim_memory(aggressive=True, unload_ollama=True)
+                    mem_snap = reclaim_out["after"]
+                    if not mem_snap.get("can_run_lightweight", True):
+                        runtime_task_tracker.fail_task(response_id, "RESOURCE_EXHAUSTION", mem_snap["reason"])
+                        err_msg = (
+                            f"System RAM is critically low ({mem_snap['reason']}). "
+                            "Full LLM inference is paused to keep Windows and Mark stable. "
+                            "Lightweight commands (task updates, file checks, memory status, Free RAM) remain available."
+                        )
+                        send_sse({'type': 'error', 'done': True, 'reply': err_msg, 'error': err_msg, 'model': MODEL})
+                        return
                 try:
                     raw_answer = internal_chat(
                         effective_message,
@@ -2644,7 +2684,7 @@ class MarkHandler(BaseHTTPRequestHandler):
             # Non-streaming chat endpoint
             if orch_decision is not None and orch_decision.route != WorkflowRoute.DIRECT_RESPONSE:
                 task_rec = runtime_task_tracker.start_task(orch_decision.task_class.value, task_id=response_id)
-                cap_ok, cap_reason = resource_monitor.check_capacity()
+                cap_ok, cap_reason = resource_monitor.check_capacity(auto_reclaim=True)
                 if not cap_ok:
                     runtime_task_tracker.fail_task(task_rec.task_id, "RESOURCE_EXHAUSTION", cap_reason)
                     self.respond(503, {"error": build_user_facing_error("RESOURCE_EXHAUSTION", cap_reason), "task_id": task_rec.task_id})
@@ -2803,11 +2843,52 @@ class MarkHandler(BaseHTTPRequestHandler):
         print(f"[Mark] {args[0]}")
 
 
+def _register_runtime_memory_hooks():
+    """Registers runtime inspectors and cleanup hooks so memory diagnostics & reclaim stay accurate."""
+    def _inspect_components():
+        with _conversation_lock:
+            conv_len = len(_conversation_history)
+        return {
+            "whisper_stt_loaded": _whisper_model is not None,
+            "wake_whisper_loaded": getattr(voice_service, "_wake_whisper_model", None) is not None,
+            "kokoro_tts_loaded": getattr(voice_service.tts_engine, "_kokoro", None) is not None,
+            "voice_listener_enabled": bool(getattr(voice_service, "enabled", False)),
+            "in_memory_history_items": conv_len,
+        }
+
+    def _cleanup_components(aggressive: bool):
+        trimmed = False
+        with _conversation_lock:
+            global _conversation_history
+            if len(_conversation_history) > 30:
+                _conversation_history = _conversation_history[-30:]
+                trimmed = True
+        freed_whisper = False
+        if aggressive:
+            freed_whisper = unload_whisper_model()
+        return {"history_trimmed": trimmed, "whisper_unloaded": freed_whisper}
+
+    resource_monitor.register_runtime_inspector(_inspect_components)
+    resource_monitor.register_cleanup_hook("app_runtime", _cleanup_components)
+
+
+_register_runtime_memory_hooks()
+
+
 def _prewarm_models():
     """
-    Concurrent pre-warming: actively holds Whisper, Qwen (LLM), and Kokoro (TTS)
-    in RTX 3050 VRAM with keep_alive: -1 to guarantee zero boot latency.
+    Memory-conscious pre-warming:
+    - Uses bounded keep_alive (default 3m instead of permanent -1) so Ollama releases RAM/VRAM when idle.
+    - Skips heavy pre-warming under low RAM so startup preserves free RAM.
+    - Leaves Whisper STT lazy-loaded by default (set MARK_PREWARM_WHISPER=1 to eager-load).
     """
+    mem = resource_monitor.assess_memory()
+    if mem.get("lightweight_mode"):
+        print(f"[Mark] Skipping startup model pre-warm to conserve RAM ({mem.get('reason')}).")
+        return
+
+    keep_alive = os.environ.get("MARK_OLLAMA_KEEP_ALIVE", "3m")
+
     def _warm_ollama():
         try:
             req = Request(
@@ -2817,37 +2898,38 @@ def _prewarm_models():
                     "messages": [{"role": "user", "content": "Ready"}],
                     "stream": False,
                     "think": False,
-                    "keep_alive": -1,
-                    "options": {"num_ctx": 4096}
+                    "keep_alive": keep_alive,
+                    "options": {"num_ctx": 2048}
                 }).encode(),
                 headers={"Content-Type": "application/json"},
                 method="POST"
             )
             with urlopen(req, timeout=30) as resp:
                 resp.read()
-            print(f"[Mark] Ollama {MODEL} pre-warmed successfully in GPU VRAM (keep_alive: permanent).")
+            print(f"[Mark] Ollama {MODEL} pre-warmed (keep_alive={keep_alive}, num_ctx=2048).")
         except Exception as exc:
             print(f"[Mark] Ollama pre-warm notice: {exc}")
 
-    def _warm_whisper():
-        try:
-            get_whisper_model()
-            print(f"[Mark] Faster-Whisper {WHISPER_MODEL_NAME} pre-warmed in VRAM.")
-        except Exception as exc:
-            print(f"[Mark] Whisper pre-warm notice: {exc}")
+    threads = [threading.Thread(target=_warm_ollama, daemon=True)]
+    if os.environ.get("MARK_PREWARM_WHISPER", "0") == "1":
+        def _warm_whisper():
+            try:
+                get_whisper_model()
+                print(f"[Mark] Faster-Whisper {WHISPER_MODEL_NAME} pre-warmed.")
+            except Exception as exc:
+                print(f"[Mark] Whisper pre-warm notice: {exc}")
+        threads.append(threading.Thread(target=_warm_whisper, daemon=True))
 
-    def _warm_kokoro():
-        try:
-            tts_engine = voice_service.tts_engine
-            tts_engine.synthesize_wav_bytes("Ready.")
-            print("[Mark] Kokoro TTS pre-warmed successfully.")
-        except Exception as exc:
-            print(f"[Mark] Kokoro pre-warm notice: {exc}")
+    if os.environ.get("MARK_PREWARM_KOKORO", "0") == "1":
+        def _warm_kokoro():
+            try:
+                voice_service.tts_engine.synthesize_wav_bytes("Ready.")
+                print("[Mark] Kokoro TTS pre-warmed successfully.")
+            except Exception as exc:
+                print(f"[Mark] Kokoro pre-warm notice: {exc}")
+        threads.append(threading.Thread(target=_warm_kokoro, daemon=True))
 
-    t1 = threading.Thread(target=_warm_ollama, daemon=True)
-    t2 = threading.Thread(target=_warm_whisper, daemon=True)
-    t3 = threading.Thread(target=_warm_kokoro, daemon=True)
-    for t in (t1, t2, t3):
+    for t in threads:
         t.start()
 
 

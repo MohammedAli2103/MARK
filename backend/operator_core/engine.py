@@ -132,6 +132,47 @@ class OperatorEngine:
                 confidence=1.0,
             )
 
+        # 1b. Lightweight Memory Diagnostics & RAM Reclaim commands (work even under critical RAM pressure)
+        if re.search(r"\b(?:free\s+(?:up\s+)?ram|free\s+(?:up\s+)?memory|unload\s+(?:the\s+)?(?:idle\s+)?model|reclaim\s+memory)\b", low):
+            from backend.stability.runtime_manager import resource_monitor
+            rec = resource_monitor.reclaim_memory(aggressive=True, unload_ollama=True)
+            after = rec["after"]
+            return OperatorIntentDecision(
+                is_operator_intent=True,
+                intent="system_free_memory",
+                direct_reply=(
+                    f"Memory cleanup complete (freed ~{rec['freed_ram_mb']:.0f} MB). "
+                    f"Available RAM is now {after['available_mb']:.0f} MB / {after['total_mb']:.0f} MB "
+                    f"({after['ram_percent']:.1f}% used, state: {after['level'].upper()})."
+                ),
+                confidence=0.98,
+            )
+
+        if re.search(r"\b(?:memory\s+status|memory\s+diagnostics|ram\s+status|ram\s+usage|how\s+much\s+ram)\b", low):
+            from backend.stability.runtime_manager import resource_monitor
+            diag = resource_monitor.get_detailed_diagnostics()
+            ram = diag["ram"]
+            gpu = diag["gpu"]
+            ol = diag["ollama"]
+            th = diag["thresholds"]
+            loaded_str = ", ".join(m.get("name", "?") for m in ol.get("loaded_models", [])) or "none"
+            return OperatorIntentDecision(
+                is_operator_intent=True,
+                intent="system_memory_status",
+                direct_reply=(
+                    f"**System Memory Diagnostics ({diag['pressure_level'].upper()}):**\n"
+                    f"- System RAM: {ram['used_gb']:.2f} GB used / {ram['total_gb']:.2f} GB total "
+                    f"(**{ram['available_mb']:.0f} MB available**, {ram['percent']:.1f}% used)\n"
+                    f"- GPU VRAM ({gpu['name']}): {gpu['vram_used_mb']} MB used / {gpu['vram_total_mb']} MB total "
+                    f"({gpu['vram_free_mb']} MB free)\n"
+                    f"- Ollama ({ol['model_loading_status']}): {ol['process_ram_mb']:.0f} MB RAM, loaded models: {loaded_str}\n"
+                    f"- Mark Backend: {diag['mark_backend']['process_ram_mb']:.0f} MB RAM\n"
+                    f"- Thresholds: Warning < {th['warning_free_ram_mb']:.0f} MB / >= {th['warning_ram_percent']:.0f}%, "
+                    f"Critical < {th['critical_free_ram_mb']:.0f} MB / >= {th['critical_ram_percent']:.0f}%"
+                ),
+                confidence=0.98,
+            )
+
         # 2. Personal Task & Responsibility Manager (Module B) — skip if asking for a PDF/DOCX/Excel report
         wants_report_file = bool(re.search(r"\b(?:pdf|docx|word\s+doc|excel|xlsx|spreadsheet|report\s+(?:file|about|containing))\b", low))
         if not wants_report_file and not re.search(r"\b(?:schedule\s+a\s+task\s+for|every\s+day|every\s+morning|cron)\b", low):

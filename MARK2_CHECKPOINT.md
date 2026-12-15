@@ -28,4 +28,11 @@
 - `tests/test_mark2_milestone4_and_acceptance.py`: 4/4 passed.
 - `tests/test_mark2_http_api.py`: 2/2 passed.
 - `tests/test_mark2_ui_playwright.py`: 1/1 passed (real Chrome across all 11 screens, `Ctrl+K`, sidebar collapse, task creation, AI Chat streaming + live execution, mobile viewport, 0 page/console errors).
-- `tests/test_backend_recovery.py`: verified passing.
+- `tests/test_backend_recovery.py`: 8/8 passed.
+- `tests/test_mark2_memory_management.py`: 7/7 passed (normal, warning lightweight mode, critical non-contradictory guard, live VRAM/bounded keep_alive, bounded chat history, model unload recovery, HTTP diagnostics & reclaim).
+
+## 3. Memory Management & Optimization Architecture
+- **Consistent Warning vs Critical Guard (`backend/stability/runtime_manager.py`)**: Separated Warning (`< 1024 MB` free or `>= 90%` used -> activates lightweight mode, reduced context, bounded keep-alive) from Critical (`< 350 MB` free or `>= 98%` used -> attempts `reclaim_memory()`, then pauses heavy workflows while preserving lightweight operator/status commands). Reason strings state the exact triggered condition without contradiction.
+- **Live GPU VRAM Probe (`backend/performance/monitor.py`, `backend/model_router/router.py`)**: Replaced hardcoded static VRAM values with a 5s TTL `nvidia-smi` sampler and fixed `snap.vram_free_mb`.
+- **Context & Startup RAM Conservation (`app.py`, `voice_service.py`, `backend/mroce/budgeter.py`)**: Replaced `keep_alive: -1` with bounded `MARK_OLLAMA_KEEP_ALIVE` (default `3m`), lazy-loaded main Whisper STT (`MARK_PREWARM_WHISPER=0`), moved `tiny.en` wake spotting to CPU `int8` by default (`MARK_WAKE_DEVICE=cpu`) to keep 6 GB GPU VRAM free for Ollama KV cache, capped `_conversation_history` in RAM at 60 items, and dynamically scaled `num_ctx` down (`2048`/`4096`) under memory pressure.
+- **Diagnostics & Reclaim UI/APIs (`backend/api/ui_endpoints.py`, `frontend/js/history_settings.js`, `frontend/js/files_models.js`)**: Added `GET /api/system/memory`, `POST /api/system/memory/free`, `POST /api/models/unload`, Settings **Memory & Resource Diagnostics** card, and AI Models live VRAM/Ollama RAM status + **Unload Model** button.

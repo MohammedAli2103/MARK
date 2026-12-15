@@ -5,6 +5,7 @@ and User-Facing Error Reporting for Mark (Parts 1, 5 & 6).
 
 from dataclasses import dataclass, field, asdict
 from enum import Enum
+import gc
 import json
 import logging
 import os
@@ -67,7 +68,7 @@ def build_user_facing_error(category: str, detail: str = "", checkpoint_id: str 
     if cat == "WORKER_CRASH":
         return f"One of my execution workers encountered an error{cp_note} ({detail or 'worker stopped'}). The main assistant is still running, and I've preserved the task state."
     if cat == "RESOURCE_EXHAUSTION":
-        return f"I'm running low on available memory ({detail or 'resource guard triggered'}). I've paused this resource-intensive operation to protect the rest of the application."
+        return f"Memory guard triggered ({detail or 'available system RAM is below the configured safety threshold'}). I've paused this heavy operation to protect system stability."
     if cat == "NETWORK_TIMEOUT":
         return f"A network operation timed out{cp_note}: {detail or 'upstream timed out'}. Mark remains online and ready."
     if cat == "LLM_FAILURE":
@@ -77,54 +78,399 @@ def build_user_facing_error(category: str, detail: str = "", checkpoint_id: str 
     return f"The task encountered a recoverable error{cp_note}: {detail or 'unexpected failure'}. Mark remains operational."
 
 
+class MemoryPressureLevel(str, Enum):
+    NORMAL = "normal"
+    WARNING = "warning"
+    CRITICAL = "critical"
+
+
 class ResourceMonitor:
-    """Monitors system memory and bounds concurrent heavy task execution."""
+    """Monitors system memory, distinguishes warning vs critical pressure, and manages graceful recovery."""
 
     def __init__(
         self,
         max_concurrent_heavy: int = int(os.environ.get("MARK_MAX_CONCURRENT_TASKS", "4")),
-        min_free_ram_mb: float = float(os.environ.get("MARK_MIN_FREE_RAM_MB", "450.0")),
-        max_ram_percent: float = float(os.environ.get("MARK_MAX_RAM_PERCENT", "95.0")),
+        min_free_ram_mb: Optional[float] = None,
+        max_ram_percent: Optional[float] = None,
+        warn_free_ram_mb: Optional[float] = None,
+        warn_ram_percent: Optional[float] = None,
     ):
         self.max_concurrent_heavy = max_concurrent_heavy
-        self.min_free_ram_mb = min_free_ram_mb
-        self.max_ram_percent = max_ram_percent
+        crit_mb_env = os.environ.get("MARK_CRITICAL_FREE_RAM_MB") or os.environ.get("MARK_MIN_FREE_RAM_MB") or "350.0"
+        crit_pct_env = os.environ.get("MARK_CRITICAL_RAM_PERCENT") or os.environ.get("MARK_MAX_RAM_PERCENT") or "98.0"
+        warn_mb_env = os.environ.get("MARK_WARN_FREE_RAM_MB", "1024.0")
+        warn_pct_env = os.environ.get("MARK_WARN_RAM_PERCENT", "90.0")
+
+        self.critical_free_ram_mb = float(min_free_ram_mb if min_free_ram_mb is not None else crit_mb_env)
+        self.critical_ram_percent = float(max_ram_percent if max_ram_percent is not None else crit_pct_env)
+        self.warn_free_ram_mb = float(warn_free_ram_mb if warn_free_ram_mb is not None else warn_mb_env)
+        self.warn_ram_percent = float(warn_ram_percent if warn_ram_percent is not None else warn_pct_env)
+
+        # Preserve legacy attribute aliases for backwards compatibility
+        self.min_free_ram_mb = self.critical_free_ram_mb
+        self.max_ram_percent = self.critical_ram_percent
+
         self._semaphore = threading.BoundedSemaphore(max_concurrent_heavy)
         self._active_lock = threading.Lock()
         self._active_count = 0
+        self._last_pressure_level = MemoryPressureLevel.NORMAL
+        self._runtime_inspectors: List[Callable[[], Dict[str, Any]]] = []
+        self._cleanup_hooks: List[Tuple[str, Callable[[bool], Dict[str, Any]]]] = []
+        self._reclaim_lock = threading.Lock()
+
+    def register_runtime_inspector(self, fn: Callable[[], Dict[str, Any]]) -> None:
+        if callable(fn) and fn not in self._runtime_inspectors:
+            self._runtime_inspectors.append(fn)
+
+    def register_cleanup_hook(self, name: str, fn: Callable[[bool], Dict[str, Any]]) -> None:
+        if callable(fn):
+            self._cleanup_hooks.append((name, fn))
+
+    def _read_memory_counters(self) -> Dict[str, float]:
+        if psutil is None:
+            return {
+                "total_mb": 0.0,
+                "available_mb": 0.0,
+                "used_mb": 0.0,
+                "percent": 0.0,
+            }
+        vm = psutil.virtual_memory()
+        mib = 1024.0 * 1024.0
+        total_mb = float(vm.total) / mib
+        avail_mb = float(vm.available) / mib
+        used_mb = float(vm.total - vm.available) / mib
+        return {
+            "total_mb": total_mb,
+            "available_mb": avail_mb,
+            "used_mb": used_mb,
+            "percent": float(vm.percent),
+        }
+
+    def assess_memory(self, min_required_mb: Optional[float] = None) -> Dict[str, Any]:
+        """Evaluates current RAM against consistent warning and critical thresholds."""
+        if psutil is None:
+            return {
+                "level": MemoryPressureLevel.NORMAL.value,
+                "can_run_heavy": True,
+                "can_run_lightweight": True,
+                "lightweight_mode": False,
+                "reason": "OK (psutil unavailable)",
+                "triggers": [],
+                "total_mb": 0.0,
+                "available_mb": 0.0,
+                "used_mb": 0.0,
+                "ram_percent": 0.0,
+            }
+
+        try:
+            mem = self._read_memory_counters()
+        except Exception as exc:
+            return {
+                "level": MemoryPressureLevel.NORMAL.value,
+                "can_run_heavy": True,
+                "can_run_lightweight": True,
+                "lightweight_mode": False,
+                "reason": f"OK (sampling error: {exc})",
+                "triggers": [],
+                "total_mb": 0.0,
+                "available_mb": 0.0,
+                "used_mb": 0.0,
+                "ram_percent": 0.0,
+            }
+
+        avail_mb = mem["available_mb"]
+        pct = mem["percent"]
+        total_mb = mem["total_mb"]
+        used_mb = mem["used_mb"]
+
+        crit_mb = float(min_required_mb if min_required_mb is not None else self.critical_free_ram_mb)
+        crit_pct = float(self.critical_ram_percent)
+        warn_mb = max(self.warn_free_ram_mb, crit_mb)
+        warn_pct = min(self.warn_ram_percent, crit_pct)
+
+        crit_triggers: List[str] = []
+        if avail_mb < crit_mb:
+            crit_triggers.append(f"available RAM {avail_mb:.0f} MB < {crit_mb:.0f} MB critical floor")
+        if min_required_mb is None and pct >= crit_pct:
+            crit_triggers.append(f"RAM utilization {pct:.1f}% >= {crit_pct:.1f}% critical ceiling")
+
+        if crit_triggers:
+            self._last_pressure_level = MemoryPressureLevel.CRITICAL
+            reason = (
+                f"Critical memory pressure: {'; '.join(crit_triggers)} "
+                f"({avail_mb:.0f} MB available / {total_mb:.0f} MB total, {pct:.1f}% used)"
+            )
+            return {
+                "level": MemoryPressureLevel.CRITICAL.value,
+                "can_run_heavy": False,
+                "can_run_lightweight": avail_mb >= 120.0,
+                "lightweight_mode": True,
+                "reason": reason,
+                "triggers": crit_triggers,
+                "total_mb": round(total_mb, 1),
+                "available_mb": round(avail_mb, 1),
+                "used_mb": round(used_mb, 1),
+                "ram_percent": round(pct, 1),
+            }
+
+        warn_triggers: List[str] = []
+        if avail_mb < warn_mb:
+            warn_triggers.append(f"available RAM {avail_mb:.0f} MB < {warn_mb:.0f} MB warning target")
+        if pct >= warn_pct:
+            warn_triggers.append(f"RAM utilization {pct:.1f}% >= {warn_pct:.1f}% warning threshold")
+
+        if warn_triggers:
+            self._last_pressure_level = MemoryPressureLevel.WARNING
+            reason = (
+                f"Memory warning (lightweight mode active): {'; '.join(warn_triggers)} "
+                f"({avail_mb:.0f} MB available, critical floor {crit_mb:.0f} MB)"
+            )
+            return {
+                "level": MemoryPressureLevel.WARNING.value,
+                "can_run_heavy": True,
+                "can_run_lightweight": True,
+                "lightweight_mode": True,
+                "reason": reason,
+                "triggers": warn_triggers,
+                "total_mb": round(total_mb, 1),
+                "available_mb": round(avail_mb, 1),
+                "used_mb": round(used_mb, 1),
+                "ram_percent": round(pct, 1),
+            }
+
+        self._last_pressure_level = MemoryPressureLevel.NORMAL
+        return {
+            "level": MemoryPressureLevel.NORMAL.value,
+            "can_run_heavy": True,
+            "can_run_lightweight": True,
+            "lightweight_mode": False,
+            "reason": f"OK ({avail_mb:.0f} MB available, {pct:.1f}% used)",
+            "triggers": [],
+            "total_mb": round(total_mb, 1),
+            "available_mb": round(avail_mb, 1),
+            "used_mb": round(used_mb, 1),
+            "ram_percent": round(pct, 1),
+        }
+
+    def is_lightweight_mode(self) -> bool:
+        return self.assess_memory()["level"] != MemoryPressureLevel.NORMAL.value
 
     def snapshot(self) -> Dict[str, Any]:
-        info: Dict[str, Any] = {
+        assessment = self.assess_memory()
+        return {
             "active_heavy_tasks": self._active_count,
             "max_concurrent_heavy": self.max_concurrent_heavy,
-            "min_free_ram_mb": self.min_free_ram_mb,
-            "max_ram_percent": self.max_ram_percent,
+            "pressure_level": assessment["level"],
+            "lightweight_mode": assessment["lightweight_mode"],
+            "status_message": assessment["reason"],
+            "min_free_ram_mb": self.critical_free_ram_mb,
+            "max_ram_percent": self.critical_ram_percent,
+            "critical_free_ram_mb": self.critical_free_ram_mb,
+            "critical_ram_percent": self.critical_ram_percent,
+            "warning_free_ram_mb": self.warn_free_ram_mb,
+            "warning_ram_percent": self.warn_ram_percent,
+            "ram_percent": assessment["ram_percent"],
+            "available_ram_mb": assessment["available_mb"],
+            "used_ram_mb": assessment["used_mb"],
+            "total_ram_mb": assessment["total_mb"],
         }
-        if psutil is not None:
+
+    def reclaim_memory(self, aggressive: bool = False, unload_ollama: bool = True) -> Dict[str, Any]:
+        """Frees idle RAM/VRAM by collecting Python garbage, running cleanup hooks, and unloading idle Ollama models."""
+        with self._reclaim_lock:
+            before = self.assess_memory()
+            actions: List[str] = []
+
+            collected = gc.collect()
+            if collected:
+                actions.append(f"gc_collected={collected}")
+
             try:
-                vm = psutil.virtual_memory()
-                info["ram_percent"] = round(float(vm.percent), 1)
-                info["available_ram_mb"] = round(vm.available / (1024 * 1024), 1)
-                info["total_ram_mb"] = round(vm.total / (1024 * 1024), 1)
+                import sys
+                torch_mod = sys.modules.get("torch")
+                if torch_mod is not None and getattr(torch_mod, "cuda", None) and torch_mod.cuda.is_available():
+                    torch_mod.cuda.empty_cache()
+                    actions.append("torch_cuda_cache_cleared")
             except Exception:
                 pass
-        return info
 
-    def check_capacity(self, min_required_mb: Optional[float] = None) -> Tuple[bool, str]:
-        if psutil is None:
-            return True, "OK"
+            if unload_ollama:
+                try:
+                    from backend.model_router.lifecycle import model_lifecycle_manager
+                    loaded = model_lifecycle_manager.get_loaded_models(timeout=2.0)
+                    for entry in loaded:
+                        name = str(entry.get("name") or entry.get("model") or "").strip()
+                        if not name:
+                            continue
+                        if model_lifecycle_manager.active_lease_count(name) > 0:
+                            actions.append(f"skipped_busy_model:{name}")
+                            continue
+                        ok_u, _, msg_u = model_lifecycle_manager.unload_model(name, timeout=12.0, lock_timeout=5.0)
+                        actions.append(f"unloaded_ollama:{name}" if ok_u else f"unload_failed:{name}:{msg_u}")
+                except Exception as exc:
+                    actions.append(f"ollama_unload_notice:{exc}")
+
+            for hook_name, hook_fn in list(self._cleanup_hooks):
+                try:
+                    hook_res = hook_fn(aggressive)
+                    if hook_res:
+                        actions.append(f"{hook_name}:{hook_res}")
+                except Exception as exc:
+                    actions.append(f"{hook_name}_error:{exc}")
+
+            gc.collect()
+            after = self.assess_memory()
+            freed_mb = round(max(0.0, after["available_mb"] - before["available_mb"]), 1)
+            return {
+                "before": before,
+                "after": after,
+                "freed_ram_mb": freed_mb,
+                "actions": actions,
+                "recovered_to_normal": after["level"] == MemoryPressureLevel.NORMAL.value,
+            }
+
+    def check_capacity(self, min_required_mb: Optional[float] = None, auto_reclaim: bool = False) -> Tuple[bool, str]:
+        """Returns (True, status) unless CRITICAL RAM pressure exists; optionally attempts safe auto-reclaim first."""
+        assessment = self.assess_memory(min_required_mb=min_required_mb)
+        if assessment["can_run_heavy"]:
+            return True, assessment["reason"]
+        if auto_reclaim:
+            reclaim_res = self.reclaim_memory(aggressive=True, unload_ollama=True)
+            assessment = reclaim_res["after"]
+            if min_required_mb is not None:
+                assessment = self.assess_memory(min_required_mb=min_required_mb)
+            if assessment["can_run_heavy"]:
+                return True, f"Recovered after freeing {reclaim_res['freed_ram_mb']:.0f} MB RAM ({assessment['reason']})"
+        return False, assessment["reason"]
+
+    def get_detailed_diagnostics(self, include_processes: bool = True) -> Dict[str, Any]:
+        """Returns full system RAM, GPU VRAM, Ollama process memory, Mark backend memory, and model status."""
+        assessment = self.assess_memory()
+        mib = 1024.0 * 1024.0
+        gib = 1024.0 * 1024.0 * 1024.0
+
+        total_mb = assessment["total_mb"]
+        avail_mb = assessment["available_mb"]
+        used_mb = assessment["used_mb"]
+
+        # GPU + Ollama lifecycle metrics
+        gpu_info: Dict[str, Any] = {
+            "name": "Unknown GPU",
+            "vram_total_mb": None,
+            "vram_used_mb": None,
+            "vram_free_mb": None,
+            "vram_percent": None,
+        }
+        ollama_status: Dict[str, Any] = {
+            "running": False,
+            "process_ram_mb": 0.0,
+            "process_count": 0,
+            "loaded_models": [],
+            "active_model": os.environ.get("MODEL", "qwen3.5:4b"),
+            "model_loading_status": "unknown",
+            "keep_alive_policy": os.environ.get("MARK_OLLAMA_KEEP_ALIVE", "3m"),
+        }
+
         try:
-            vm = psutil.virtual_memory()
-            avail_mb = vm.available / (1024 * 1024)
-            req = float(min_required_mb if min_required_mb is not None else self.min_free_ram_mb)
-            if avail_mb < req or vm.percent >= self.max_ram_percent:
-                return (
-                    False,
-                    f"Available RAM {avail_mb:.0f} MB (< {req:.0f} MB threshold, {vm.percent:.1f}% used)",
-                )
-        except Exception:
-            pass
-        return True, "OK"
+            from backend.model_router.lifecycle import model_lifecycle_manager
+            lc = model_lifecycle_manager.get_status()
+            vram = lc.get("vram") or {}
+            v_tot = vram.get("vram_total_mb")
+            v_used = vram.get("vram_used_mb")
+            v_free = vram.get("vram_free_mb")
+            gpu_info = {
+                "name": vram.get("gpu_name") or "Unknown GPU",
+                "vram_total_mb": v_tot,
+                "vram_used_mb": v_used,
+                "vram_free_mb": v_free,
+                "vram_percent": round((v_used / v_tot) * 100.0, 1) if (v_tot and v_used is not None) else None,
+            }
+            loaded = lc.get("loaded_models") or []
+            leases = lc.get("active_leases") or {}
+            last_t = lc.get("recent_transitions") or []
+            if any(v > 0 for v in leases.values()):
+                load_state = "in_use"
+            elif loaded:
+                load_state = "loaded"
+            elif last_t and str(last_t[-1].get("action", "")).startswith("load"):
+                load_state = str(last_t[-1].get("action"))
+            else:
+                load_state = "unloaded"
+            ollama_status["loaded_models"] = loaded
+            ollama_status["active_model"] = lc.get("active_model") or ollama_status["active_model"]
+            ollama_status["model_loading_status"] = load_state
+            ollama_status["running"] = len(loaded) > 0 or bool(lc.get("installed_models"))
+        except Exception as exc:
+            logger.debug("Lifecycle diagnostics fallback: %s", exc)
+
+        # Process RSS inspection (Mark backend & Ollama processes)
+        mark_rss_mb = 0.0
+        ollama_rss_mb = 0.0
+        ollama_procs = 0
+        if psutil is not None:
+            try:
+                proc = psutil.Process(os.getpid())
+                mark_rss_mb = round(proc.memory_info().rss / mib, 1)
+            except Exception:
+                pass
+            if include_processes:
+                try:
+                    for p in psutil.process_iter(["name", "memory_info"]):
+                        pname = (p.info.get("name") or "").lower()
+                        if "ollama" in pname:
+                            ollama_procs += 1
+                            mi = p.info.get("memory_info")
+                            if mi is not None:
+                                ollama_rss_mb += float(mi.rss) / mib
+                except Exception:
+                    pass
+
+        if ollama_procs > 0:
+            ollama_status["running"] = True
+        ollama_status["process_ram_mb"] = round(ollama_rss_mb, 1)
+        ollama_status["process_count"] = ollama_procs
+
+        components: Dict[str, Any] = {}
+        for fn in list(self._runtime_inspectors):
+            try:
+                res = fn()
+                if isinstance(res, dict):
+                    components.update(res)
+            except Exception:
+                pass
+
+        return {
+            "pressure_level": assessment["level"],
+            "lightweight_mode": assessment["lightweight_mode"],
+            "can_run_heavy": assessment["can_run_heavy"],
+            "can_run_lightweight": assessment["can_run_lightweight"],
+            "status_message": assessment["reason"],
+            "triggers": assessment["triggers"],
+            "ram": {
+                "total_mb": round(total_mb, 1),
+                "total_gb": round((total_mb * mib) / gib, 2),
+                "available_mb": round(avail_mb, 1),
+                "available_gb": round((avail_mb * mib) / gib, 2),
+                "used_mb": round(used_mb, 1),
+                "used_gb": round((used_mb * mib) / gib, 2),
+                "percent": assessment["ram_percent"],
+            },
+            "thresholds": {
+                "warning_free_ram_mb": self.warn_free_ram_mb,
+                "warning_ram_percent": self.warn_ram_percent,
+                "critical_free_ram_mb": self.critical_free_ram_mb,
+                "critical_ram_percent": self.critical_ram_percent,
+            },
+            "gpu": gpu_info,
+            "ollama": ollama_status,
+            "mark_backend": {
+                "pid": os.getpid(),
+                "process_ram_mb": mark_rss_mb,
+                "active_heavy_tasks": self._active_count,
+                "max_concurrent_heavy": self.max_concurrent_heavy,
+                "components": components,
+            },
+        }
 
     def try_acquire_slot(self, timeout: float = 0.25) -> bool:
         acquired = self._semaphore.acquire(timeout=timeout)

@@ -173,9 +173,15 @@
     root.innerHTML = `<div class="card muted">Probing AI Models &amp; Providers…</div>`;
 
     try {
-      const data = await get('/api/models/status');
+      const [data, memDiag] = await Promise.all([
+        get('/api/models/status'),
+        get('/api/system/memory').catch(() => null),
+      ]);
       const ol = data.ollama || {};
       const provs = data.providers || {};
+      const g = memDiag?.gpu || {};
+      const olMem = memDiag?.ollama || {};
+      const ram = memDiag?.ram || {};
 
       root.innerHTML = `
         <div class="stack">
@@ -197,9 +203,18 @@
                   ${['FAST', 'BALANCED', 'QUALITY', 'EXPERIMENTAL'].map(md => `<option value="${md}" ${md === ol.performance_mode ? 'selected' : ''}>${md}</option>`).join('')}
                 </select>
                 <button type="button" class="btn btn-primary" id="modSaveLocalBtn">Apply</button>
+                <button type="button" class="btn" id="modUnloadBtn">Unload Model</button>
                 <button type="button" class="btn" data-test-prov="ollama">Test Ollama</button>
               </div>
             </div>
+            ${memDiag ? `
+              <div class="muted" style="font:400 12px var(--mono);margin-top:10px;padding-top:8px;border-top:1px solid var(--border)">
+                Status: <strong>${esc(olMem.model_loading_status || 'unknown')}</strong> ·
+                Ollama RAM: <strong>${esc(String(olMem.process_ram_mb || 0))} MB</strong> ·
+                GPU VRAM: <strong>${g.vram_used_mb != null ? `${esc(String(g.vram_used_mb))}/${esc(String(g.vram_total_mb))} MB` : 'N/A'}</strong> ·
+                System RAM Free: <strong>${esc(String(ram.available_mb || 0))} MB</strong> (${esc(String(ram.percent || 0))}% used)
+              </div>
+            ` : ''}
           </div>
 
           <div class="grid-3">
@@ -231,6 +246,12 @@
         await post('/api/models/select', { local_model, performance_mode });
         toast(`Active model updated to ${local_model} (${performance_mode}).`, 'success');
         await window.MarkShell.refreshGlobalStatus();
+        renderModels();
+      });
+
+      document.getElementById('modUnloadBtn')?.addEventListener('click', async () => {
+        const res = await post('/api/system/memory/free', { aggressive: true, unload_ollama: true });
+        toast(`Freed ${res.freed_ram_mb} MB RAM & unloaded idle models.`, 'success');
         renderModels();
       });
 

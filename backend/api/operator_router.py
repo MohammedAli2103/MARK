@@ -68,6 +68,7 @@ def handle_operator_api(
         "/api/models",
         "/api/activity",
         "/api/settings",
+        "/api/system/memory",
     )
     if not any(path == p.rstrip("/") or path.startswith(p) for p in prefixes):
         return False

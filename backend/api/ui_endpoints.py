@@ -437,6 +437,37 @@ def handle_ui_endpoints(handler: Any, path: str, method: str, query: Dict[str, L
         })
         return True
 
+    # ==================== MEMORY DIAGNOSTICS & CLEANUP ====================
+    if path == "/api/system/memory" and method == "GET":
+        from backend.stability.runtime_manager import resource_monitor
+        handler.respond(200, resource_monitor.get_detailed_diagnostics())
+        return True
+
+    if path == "/api/system/memory/free" and method == "POST":
+        body = read_json_fn(handler) or {}
+        aggressive = bool(body.get("aggressive", True))
+        unload_ollama = bool(body.get("unload_ollama", True))
+        from backend.stability.runtime_manager import resource_monitor
+        res = resource_monitor.reclaim_memory(aggressive=aggressive, unload_ollama=unload_ollama)
+        res["diagnostics"] = resource_monitor.get_detailed_diagnostics()
+        handler.respond(200, res)
+        return True
+
+    if path == "/api/models/unload" and method == "POST":
+        body = read_json_fn(handler) or {}
+        model_name = str(body.get("model") or os.environ.get("MODEL", "qwen3.5:4b")).strip()
+        from backend.model_router.lifecycle import model_lifecycle_manager
+        from backend.stability.runtime_manager import resource_monitor
+        ok, dur, msg = model_lifecycle_manager.unload_model(model_name)
+        handler.respond(200 if ok else 409, {
+            "unloaded": ok,
+            "model": model_name,
+            "duration_sec": round(dur, 3),
+            "message": msg,
+            "diagnostics": resource_monitor.get_detailed_diagnostics(),
+        })
+        return True
+
     if path == "/api/models/select" and method == "POST":
         body = read_json_fn(handler) or {}
         from backend.model_router import model_router

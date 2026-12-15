@@ -117,8 +117,14 @@ Mark 2.0 expands the assistant into a full personal AI operating environment wit
 
 ### Mark 2.0 Test Suites
 ```powershell
-.\.venv\Scripts\python.exe -m unittest tests\test_mark2_milestone1.py tests\test_mark2_milestone2.py tests\test_mark2_milestone3.py tests\test_mark2_milestone4_and_acceptance.py tests\test_mark2_http_api.py tests\test_mark2_ui_playwright.py -v
+.\.venv\Scripts\python.exe -m unittest tests\test_mark2_milestone1.py tests\test_mark2_milestone2.py tests\test_mark2_milestone3.py tests\test_mark2_milestone4_and_acceptance.py tests\test_mark2_http_api.py tests\test_mark2_ui_playwright.py tests\test_mark2_memory_management.py -v
 ```
+
+### Memory & VRAM Conservation Controls
+Mark includes adaptive RAM/VRAM management tailored for 16 GB RAM / 6 GB VRAM systems:
+- **Warning vs Critical Memory Guard**: Warning (`< 1024 MB` free or `>= 90%` RAM) enables lightweight mode (`num_ctx` scaled down to `2048`–`4096`, bounded `keep_alive`); Critical (`< 350 MB` free or `>= 98%` RAM) triggers automatic GC + idle model unloading and keeps lightweight operator/diagnostics commands available.
+- **Diagnostics & Cleanup APIs**: `GET /api/system/memory` reports RAM, GPU VRAM, Ollama RSS, active model status, Mark backend RSS, and thresholds; `POST /api/system/memory/free` and Settings / AI Models buttons free idle models immediately.
+- **Startup Environment Flags**: `MARK_OLLAMA_KEEP_ALIVE=3m`, `MARK_PREWARM_WHISPER=0` (lazy-loads STT on first voice use), `MARK_WAKE_DEVICE=cpu` (preserves GPU VRAM for Ollama).
 
 ## 📁 Project Structure
 
