@@ -533,34 +533,44 @@ class LanguageIdentifier:
         if self.lid_fn is not None:
             return self.lid_fn(audio, sample_rate)
 
-        model = None
-        if callable(self.whisper_model_provider):
-            model = self.whisper_model_provider()
-        if model is None:
-            # Conservative fallback cannot verify language cleanly -> reject ambiguous audio in strict LID
-            return "unknown", 0.0, ""
-
         wav = np.asarray(audio, dtype=np.float32).flatten()
         peak = float(np.max(np.abs(wav))) if len(wav) > 0 else 0.0
         if peak > 1e-4:
             wav = wav * (0.90 / peak)
 
-        # IMPORTANT: language=None lets multilingual Whisper detect Hindi vs English honestly!
-        segments, info = model.transcribe(
-            wav,
-            language=None,
-            beam_size=1,
-            vad_filter=False,
-            condition_on_previous_text=False,
-        )
-        lang = str(getattr(info, "language", "unknown") or "unknown").lower()
-        prob = float(getattr(info, "language_probability", 0.0) or 0.0)
-        pieces = []
-        for s in segments:
-            if getattr(s, "no_speech_prob", 0.0) > 0.72:
-                continue
-            pieces.append(s.text.strip())
-        return lang, prob, " ".join(pieces).strip()
+        def _transcribe_lid_with(model_obj):
+            if model_obj is None:
+                return "unknown", 0.0, ""
+            # IMPORTANT: language=None lets multilingual Whisper detect Hindi vs English honestly!
+            segments, info = model_obj.transcribe(
+                wav,
+                language=None,
+                beam_size=1,
+                vad_filter=False,
+                condition_on_previous_text=False,
+            )
+            lang = str(getattr(info, "language", "unknown") or "unknown").lower()
+            prob = float(getattr(info, "language_probability", 0.0) or 0.0)
+            pieces = []
+            for s in segments:
+                if getattr(s, "no_speech_prob", 0.0) > 0.72:
+                    continue
+                pieces.append(s.text.strip())
+            return lang, prob, " ".join(pieces).strip()
+
+        if callable(self.whisper_model_provider):
+            # If wired to Mark's WhisperLifecycleManager, guard against concurrent idle unload
+            if getattr(self.whisper_model_provider, "__name__", "") == "get_whisper_model":
+                try:
+                    from backend.voice.whisper_manager import whisper_lifecycle_manager
+                    with whisper_lifecycle_manager.use_model() as managed_model:
+                        return _transcribe_lid_with(managed_model)
+                except Exception:
+                    pass
+            return _transcribe_lid_with(self.whisper_model_provider())
+
+        # Conservative fallback cannot verify language cleanly -> reject ambiguous audio in strict LID
+        return "unknown", 0.0, ""
 
     def identify(self, audio: np.ndarray, sample_rate: int = 16000) -> LanguageIDResult:
         if not self.cfg.language_id_enabled:

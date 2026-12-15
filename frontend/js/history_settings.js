@@ -100,6 +100,7 @@
         const g = d.gpu || {};
         const o = d.ollama || {};
         const mb = d.mark_backend || {};
+        const comp = mb.components || {};
         const th = d.thresholds || {};
         const lvl = String(d.pressure_level || 'normal').toLowerCase();
         const badgeCls = lvl === 'critical' ? 'badge-red' : (lvl === 'warning' ? 'badge-amber' : 'badge-green');
@@ -107,6 +108,10 @@
           ? `${g.vram_used_mb} MB / ${g.vram_total_mb} MB (${g.vram_free_mb} MB free)`
           : 'Unavailable';
         const loadedList = (o.loaded_models || []).map(x => x.name || x.model).filter(Boolean).join(', ') || 'None loaded';
+        const wStatus = comp.whisper_stt_status || (comp.whisper_stt_loaded ? 'loaded' : 'unloaded');
+        const wIdle = comp.whisper_idle_remaining_sec != null
+          ? `unload in ${comp.whisper_idle_remaining_sec}s`
+          : `timeout ${comp.whisper_idle_timeout_sec ?? 120}s`;
         return `
           <div class="row-wrap" style="justify-content:space-between;margin-bottom:10px">
             <span class="badge ${badgeCls}">${esc(lvl.toUpperCase())}${d.lightweight_mode ? ' · LIGHTWEIGHT MODE' : ''}</span>
@@ -129,9 +134,9 @@
               <div>Mark Backend: <strong>${esc(String(mb.process_ram_mb || 0))} MB</strong></div>
             </div>
             <div class="card card-elevated" style="padding:10px">
-              <div class="muted" style="font-size:11.5px">Active LLM &amp; Status</div>
-              <div>Model: <strong>${esc(o.active_model || 'qwen3.5:4b')}</strong></div>
-              <div style="font:500 12px var(--mono);margin-top:3px">Status: ${esc(o.model_loading_status || 'unknown')} (${esc(loadedList)})</div>
+              <div class="muted" style="font-size:11.5px">Active LLM &amp; Whisper STT</div>
+              <div>LLM: <strong>${esc(o.active_model || 'qwen3.5:4b')}</strong> (${esc(o.model_loading_status || 'unknown')})</div>
+              <div style="font:500 12px var(--mono);margin-top:3px">Whisper STT: ${esc(wStatus)} (${esc(wIdle)})</div>
             </div>
             <div class="card card-elevated" style="padding:10px">
               <div class="muted" style="font-size:11.5px">Warning Threshold</div>

@@ -78,6 +78,8 @@ from backend.model_router import (
 )
 from backend.model_router.lifecycle import model_lifecycle_manager
 from backend.providers.llm_clients import ollama_client
+from backend.specialized.weather import is_weather_query, fetch_weather_open_meteo
+from backend.voice.whisper_manager import whisper_lifecycle_manager
 from backend.memory import (
     conversation_manager,
     project_memory,
@@ -321,56 +323,50 @@ SYSTEM_PROMPT = (
 
 
 
-def get_whisper_model():
-    global _whisper_model, WHISPER_DEVICE, WHISPER_COMPUTE_TYPE
-    if _whisper_model is None:
-        with _whisper_lock:
-            if _whisper_model is None:
-                print(f"[Mark] Loading Whisper {WHISPER_MODEL_NAME} ({WHISPER_DEVICE}, {WHISPER_COMPUTE_TYPE})...")
-                try:
-                    _whisper_model = WhisperModel(
-                        WHISPER_MODEL_NAME,
-                        device=WHISPER_DEVICE,
-                        compute_type=WHISPER_COMPUTE_TYPE,
-                    )
-                except Exception as exc:
-                    if WHISPER_DEVICE != "cpu":
-                        print(f"[Mark] Whisper CUDA initialization failed ({exc}); falling back to CPU...")
-                        WHISPER_DEVICE = "cpu"
-                        WHISPER_COMPUTE_TYPE = "int8"
-                        _whisper_model = WhisperModel(
-                            WHISPER_MODEL_NAME,
-                            device="cpu",
-                            compute_type="int8",
-                        )
-                    else:
-                        raise
-    return _whisper_model
+def _load_whisper_instance(model_name: str, device: str, compute_type: str):
+    global WHISPER_DEVICE, WHISPER_COMPUTE_TYPE
+    print(f"[Mark] Loading Whisper {model_name} ({device}, {compute_type})...")
+    try:
+        return WhisperModel(model_name, device=device, compute_type=compute_type)
+    except Exception as exc:
+        if device != "cpu":
+            print(f"[Mark] Whisper CUDA initialization failed ({exc}); falling back to CPU...")
+            WHISPER_DEVICE = "cpu"
+            WHISPER_COMPUTE_TYPE = "int8"
+            whisper_lifecycle_manager.device = "cpu"
+            whisper_lifecycle_manager.compute_type = "int8"
+            return WhisperModel(model_name, device="cpu", compute_type="int8")
+        raise
 
 
-def unload_whisper_model() -> bool:
-    """Releases main Whisper STT model from RAM/VRAM; reloads lazily on next voice request."""
+def _sync_whisper_global(model_obj):
     global _whisper_model
-    unloaded = False
-    with _whisper_lock:
-        if _whisper_model is not None:
-            _whisper_model = None
-            unloaded = True
-    if unloaded:
-        import gc
-        gc.collect()
-        try:
-            import sys
-            torch_mod = sys.modules.get("torch")
-            if torch_mod is not None and getattr(torch_mod, "cuda", None) and torch_mod.cuda.is_available():
-                torch_mod.cuda.empty_cache()
-        except Exception:
-            pass
-    return unloaded
+    _whisper_model = model_obj
+
+
+whisper_lifecycle_manager.configure(
+    model_name=WHISPER_MODEL_NAME,
+    device=WHISPER_DEVICE,
+    compute_type=WHISPER_COMPUTE_TYPE,
+    loader_fn=_load_whisper_instance,
+    sync_callback=_sync_whisper_global,
+)
+
+
+def get_whisper_model():
+    global _whisper_model
+    model = whisper_lifecycle_manager.get_model()
+    _whisper_model = model
+    return model
+
+
+def unload_whisper_model(reason: str = "manual") -> bool:
+    """Safely releases main Whisper STT model unless active transcription holds it."""
+    res = whisper_lifecycle_manager.unload(reason=reason)
+    return bool(res.get("unloaded", False))
 
 
 def internal_transcribe(audio_input, beam_size=1):
-    model = get_whisper_model()
     try:
         if isinstance(audio_input, np.ndarray):
             if audio_input.dtype != np.float32:
@@ -381,25 +377,26 @@ def internal_transcribe(audio_input, beam_size=1):
                 if max_val > 1e-4:
                     audio_input = audio_input * (0.90 / max_val)
 
-        segments, info = model.transcribe(
-            audio_input,
-            language="en",
-            beam_size=beam_size,
-            vad_filter=True,
-            initial_prompt="Mark is an intelligent personal AI assistant. Interactive English voice commands.",
-            condition_on_previous_text=False,
-        )
-        valid_pieces = []
-        for segment in segments:
-            # Confidence filtering (Bug 1 & 3)
-            no_speech = getattr(segment, "no_speech_prob", 0.0)
-            avg_logp = getattr(segment, "avg_logprob", 0.0)
-            if no_speech > 0.65 or avg_logp < -1.15:
-                continue
-            txt = segment.text.strip()
-            if txt.lower() in SILENCE_HALLUCINATIONS:
-                continue
-            valid_pieces.append(txt)
+        with whisper_lifecycle_manager.use_model() as model:
+            segments, info = model.transcribe(
+                audio_input,
+                language="en",
+                beam_size=beam_size,
+                vad_filter=True,
+                initial_prompt="Mark is an intelligent personal AI assistant. Interactive English voice commands.",
+                condition_on_previous_text=False,
+            )
+            valid_pieces = []
+            for segment in segments:
+                # Confidence filtering (Bug 1 & 3)
+                no_speech = getattr(segment, "no_speech_prob", 0.0)
+                avg_logp = getattr(segment, "avg_logprob", 0.0)
+                if no_speech > 0.65 or avg_logp < -1.15:
+                    continue
+                txt = segment.text.strip()
+                if txt.lower() in SILENCE_HALLUCINATIONS:
+                    continue
+                valid_pieces.append(txt)
 
         transcript = " ".join(valid_pieces).strip()
         if is_acoustic_echo(transcript):
@@ -976,19 +973,37 @@ def voice_chat_handler(message: str, stream_callback=None) -> str:
                 stream_callback(err_msg)
             return err_msg
 
-    # Check web search intent for voice inquiries
+    # Automatic live Open-Meteo weather retrieval for voice inquiries
     effective_message = message
     web_results = []
-    is_search, search_query = detect_web_search_intent(message)
-    if is_search and search_query:
-        try:
-            s_count = extract_requested_count(message, default=4)
-            s_type = "news" if any(w in message.lower() for w in ["news", "headlines", "stories"]) else "auto"
-            web_results = execute_web_pipeline_sync(search_query, max_results=s_count, search_type=s_type)
-            if web_results:
-                effective_message = inject_web_context(message, web_results, query=search_query)
-        except Exception as s_err:
-            print(f"[Mark] Voice web search failed: {s_err}")
+    if is_weather_query(message):
+        w_res = fetch_weather_open_meteo(message)
+        if not w_res:
+            err_msg = (
+                "I could not retrieve live weather data from Open-Meteo right now. "
+                "Please verify your internet connection or specify the city and try again."
+            )
+            commit_conversation_turn(message, err_msg)
+            if stream_callback:
+                stream_callback(err_msg)
+            return err_msg
+        web_results = [w_res]
+        effective_message = (
+            f"User Question: {message}\n\n"
+            f"Verified Open-Meteo Meteorological Report:\n{w_res.get('content', '')}\n\n"
+            f"Instruction: Clearly distinguish current observed conditions from forecast projections."
+        )
+    else:
+        is_search, search_query = detect_web_search_intent(message)
+        if is_search and search_query:
+            try:
+                s_count = extract_requested_count(message, default=4)
+                s_type = "news" if any(w in message.lower() for w in ["news", "headlines", "stories"]) else "auto"
+                web_results = execute_web_pipeline_sync(search_query, max_results=s_count, search_type=s_type)
+                if web_results:
+                    effective_message = inject_web_context(message, web_results, query=search_query)
+            except Exception as s_err:
+                print(f"[Mark] Voice web search failed: {s_err}")
 
     answer = internal_chat(effective_message, stream_callback=stream_callback, is_voice=True)
     enriched_answer, _ = verify_and_enrich_chat_response(answer, user_prompt=message)
@@ -1033,6 +1048,9 @@ voice_service = VoiceService(
     turn_id_fn=get_next_turn_id,
     lid_model_fn=get_whisper_model,
     auto_listen_after_response=False,
+)
+whisper_lifecycle_manager.configure(
+    session_active_fn=lambda: bool(getattr(voice_service, "session_active", False))
 )
 
 
@@ -1563,26 +1581,26 @@ class MarkHandler(BaseHTTPRequestHandler):
                 audio_path = audio_file.name
 
             try:
-                _model = get_whisper_model()
-                segments, info = _model.transcribe(
-                    audio_path,
-                    language="en",
-                    beam_size=1,
-                    vad_filter=True,
-                    initial_prompt="Mark is an intelligent personal AI assistant. Interactive English voice commands.",
-                    condition_on_previous_text=False,
-                )
+                with whisper_lifecycle_manager.use_model() as _model:
+                    segments, info = _model.transcribe(
+                        audio_path,
+                        language="en",
+                        beam_size=1,
+                        vad_filter=True,
+                        initial_prompt="Mark is an intelligent personal AI assistant. Interactive English voice commands.",
+                        condition_on_previous_text=False,
+                    )
 
-                valid_pieces = []
-                for segment in segments:
-                    no_speech = getattr(segment, "no_speech_prob", 0.0)
-                    avg_logp = getattr(segment, "avg_logprob", 0.0)
-                    if no_speech > 0.65 or avg_logp < -1.15:
-                        continue
-                    txt = segment.text.strip()
-                    if txt.lower() in SILENCE_HALLUCINATIONS:
-                        continue
-                    valid_pieces.append(txt)
+                    valid_pieces = []
+                    for segment in segments:
+                        no_speech = getattr(segment, "no_speech_prob", 0.0)
+                        avg_logp = getattr(segment, "avg_logprob", 0.0)
+                        if no_speech > 0.65 or avg_logp < -1.15:
+                            continue
+                        txt = segment.text.strip()
+                        if txt.lower() in SILENCE_HALLUCINATIONS:
+                            continue
+                        valid_pieces.append(txt)
 
                 transcript = " ".join(valid_pieces).strip()
 
@@ -2474,10 +2492,27 @@ class MarkHandler(BaseHTTPRequestHandler):
                     route="direct_response",
                 )
                 is_search, search_query = (False, None)
-                if attached_docs or always_search:
+                if is_weather_query(message):
+                    w_res = fetch_weather_open_meteo(message)
+                    if not w_res:
+                        err_msg = (
+                            "I could not retrieve live weather data from Open-Meteo right now. "
+                            "Please check network connectivity or specify the city name cleanly."
+                        )
+                        commit_conversation_turn(message, err_msg)
+                        send_sse({'type': 'error', 'done': True, 'reply': err_msg, 'error': err_msg, 'model': MODEL})
+                        return
+                    web_results = [w_res]
+                    effective_message = (
+                        f"User Question: {message}\n\n"
+                        f"Verified Open-Meteo Meteorological Report:\n{w_res.get('content', '')}\n\n"
+                        f"Instruction: Clearly distinguish Current Observed Conditions from Forecast Projections."
+                    )
+                elif attached_docs or always_search:
                     is_search, search_query = detect_web_search_intent(message, always_search=always_search)
 
-                web_results = []
+                if not web_results:
+                    web_results = []
                 if is_search and search_query:
                     trace.t_search_start = time.perf_counter()
                     send_sse({
@@ -2733,10 +2768,25 @@ class MarkHandler(BaseHTTPRequestHandler):
                 return
 
             is_search, search_query = (False, None)
-            if attached_docs or always_search:
-                is_search, search_query = detect_web_search_intent(message, always_search=always_search)
-
             web_results = []
+            if is_weather_query(message):
+                w_res = fetch_weather_open_meteo(message)
+                if not w_res:
+                    err_msg = (
+                        "I could not retrieve live weather data from Open-Meteo right now. "
+                        "Please verify internet access or specify a city name and try again."
+                    )
+                    commit_conversation_turn(message, err_msg)
+                    self.respond(200, {"reply": err_msg, "model": MODEL, "weather_error": True})
+                    return
+                web_results = [w_res]
+                effective_message = (
+                    f"User Question: {message}\n\n"
+                    f"Verified Open-Meteo Meteorological Report:\n{w_res.get('content', '')}\n\n"
+                    f"Instruction: Clearly distinguish Current Observed Conditions from Forecast Projections."
+                )
+            elif attached_docs or always_search:
+                is_search, search_query = detect_web_search_intent(message, always_search=always_search)
             if is_search and search_query:
                 t_search_start = time.time()
                 try:
@@ -2848,8 +2898,15 @@ def _register_runtime_memory_hooks():
     def _inspect_components():
         with _conversation_lock:
             conv_len = len(_conversation_history)
+        w_stat = whisper_lifecycle_manager.get_status()
         return {
-            "whisper_stt_loaded": _whisper_model is not None,
+            "whisper_stt_loaded": w_stat["loaded"],
+            "whisper_stt_status": w_stat["status"],
+            "whisper_idle_timeout_sec": w_stat["idle_timeout_sec"],
+            "whisper_idle_remaining_sec": w_stat["idle_remaining_sec"],
+            "whisper_active_transcriptions": w_stat["active_transcriptions"],
+            "whisper_unload_count": w_stat["unload_count"],
+            "whisper_last_unload_reason": w_stat["last_unload_reason"],
             "wake_whisper_loaded": getattr(voice_service, "_wake_whisper_model", None) is not None,
             "kokoro_tts_loaded": getattr(voice_service.tts_engine, "_kokoro", None) is not None,
             "voice_listener_enabled": bool(getattr(voice_service, "enabled", False)),
@@ -2865,7 +2922,7 @@ def _register_runtime_memory_hooks():
                 trimmed = True
         freed_whisper = False
         if aggressive:
-            freed_whisper = unload_whisper_model()
+            freed_whisper = unload_whisper_model(reason="memory_reclaim")
         return {"history_trimmed": trimmed, "whisper_unloaded": freed_whisper}
 
     resource_monitor.register_runtime_inspector(_inspect_components)
@@ -3008,5 +3065,6 @@ if __name__ == "__main__":
         except Exception:
             pass
         voice_service.stop()
+        whisper_lifecycle_manager.shutdown()
         upload_manager.cleanup_all()
         server.server_close()

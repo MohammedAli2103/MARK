@@ -32,7 +32,7 @@ from backend.research_engine.models import (
 )
 from backend.research_engine.search_engine import research_search_engine
 from backend.research_engine.storage import research_storage
-from backend.specialized.weather import weather_service
+from backend.specialized.weather import is_weather_query, weather_service
 
 
 class ResearchAgent:
@@ -214,9 +214,8 @@ class ResearchAgent:
                 }
 
         # Check specialized Open-Meteo weather fast path
-        w_match = re.search(r"(?i)\b(?:weather|temperature)\s+(?:in|for|at)\s+([a-zA-Z\s]+)", objective)
-        if objective.lower().startswith("weather:") or w_match:
-            city = objective.split(":", 1)[1].strip() if objective.lower().startswith("weather:") else w_match.group(1).strip()
+        if objective.lower().startswith("weather:") or is_weather_query(objective):
+            city = objective.split(":", 1)[1].strip() if objective.lower().startswith("weather:") else weather_service.clean_location_input(objective)
             w_res = await weather_service.fetch_weather(city)
             if w_res:
                 page = ExtractedPage(
@@ -251,6 +250,26 @@ class ResearchAgent:
                 research_storage.save(dossier)
                 timings["research_completed"] = time.perf_counter()
                 return dossier, {"timings": timings, "cache_hit": False, "search_requests": 1, "model_calls": 0}
+            # Explicit failure dossier when live Open-Meteo retrieval fails (never fabricate weather)
+            timings["research_completed"] = time.perf_counter()
+            failed_dossier = ResearchDossier(
+                dossier_id=f"dos_{uuid.uuid4().hex[:10]}",
+                conversation_id=conversation_id,
+                task_id=task_id,
+                research_objective=objective,
+                depth=ResearchDepth.SHALLOW,
+                is_time_sensitive=True,
+                research_questions=[objective],
+                queries_used=[f"weather:{city}"],
+                findings=[f"Live weather retrieval via Open-Meteo failed for location '{city}'."],
+                extracted_pages=[],
+                source_assessments=[],
+                pages_retrieved_count=0,
+                pages_extracted_count=0,
+                search_requests_count=1,
+                model_used="open-meteo-failed",
+            )
+            return failed_dossier, {"timings": timings, "cache_hit": False, "search_requests": 1, "model_calls": 0, "weather_failed": True, "weather_city": city}
 
         # 2. Query Generation
         if progress_callback:

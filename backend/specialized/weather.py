@@ -62,6 +62,40 @@ def _wind_direction_compass(degrees: Optional[float]) -> str:
     return compass_sectors[idx]
 
 
+# Non-weather technical/coding phrases that happen to mention words like 'temperature' or 'forecast'
+WEATHER_CONCEPT_EXCLUDE_RE = re.compile(
+    r"(?i)\b(?:sensor|thermometer|thermocouple|dht11|dht22|bmp280|bme280|lm35|"
+    r"microcontroller|arduino|esp32|stm32|api\s+code|implement|widget|html|css|react|python|"
+    r"neural\s+network|sales\s+forecast|revenue\s+forecast|financial\s+forecast|"
+    r"demand\s+forecast|stock\s+forecast|budget\s+forecast|growth\s+forecast)\b"
+)
+
+WEATHER_INTENT_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:today(?:'s)?|tomorrow(?:'s)?|tonight(?:'s)?|current|live|local|weekly|hourly|daily)?\s*"
+    r"(?:weather(?:\s+forecast|\s+report|\s+update|\s+conditions?)?|temperature|rain\s+probability|"
+    r"chance\s+of\s+rain|precipitation(?:\s+probability)?|rainfall|humidity|wind\s+speed|uv\s+index)\b"
+    r"|\bwill\s+it\s+rain\b"
+    r"|\bis\s+it\s+(?:raining|sunny|cloudy|hot|cold|humid|windy)\b"
+    r"|\bcurrent\s+conditions\s+(?:in|at|for)\b"
+    r")"
+)
+
+
+def is_weather_query(text: str) -> bool:
+    """Returns True when the user is asking for real meteorological conditions or forecasts."""
+    clean = (text or "").strip()
+    if not clean:
+        return False
+    if WEATHER_CONCEPT_EXCLUDE_RE.search(clean) and not re.search(r"(?i)\b(?:weather\s+(?:in|at|for)|will\s+it\s+rain|today(?:'s)?\s+weather)\b", clean):
+        return False
+    # Standalone 'forecast' without 'weather' (e.g., 'what is the forecast in Seattle') counts;
+    # conceptual definitions ('explain what weather is') do not require live Open-Meteo unless real conditions asked.
+    if re.search(r"(?i)^(?:explain|define)\s+(?:what\s+)?(?:weather|humidity|temperature|rain)\s+(?:is|means)\b", clean):
+        return False
+    return bool(WEATHER_INTENT_RE.search(clean))
+
+
 class OpenMeteoWeatherService:
     """Specialist weather integration for Mark using Open-Meteo APIs."""
 
@@ -74,16 +108,26 @@ class OpenMeteoWeatherService:
             return self.default_city
 
         # Check for explicit "in/at/for <city>"
-        m = re.search(r"(?i)\b(?:in|at|for)\s+([a-zA-Z\s]+?)(?:\s+(?:today|now|right\s+now|currently)|\?|$)", raw_input)
+        m = re.search(
+            r"(?i)\b(?:in|at|for)\s+([a-zA-Z][a-zA-Z\s.\-]{1,40}?)(?:\s+(?:today|tomorrow|tonight|now|right\s+now|currently|this\s+week)|\?|$)",
+            raw_input,
+        )
         if m:
             city_cand = m.group(1).strip(" ?.,!:")
-            if city_cand and city_cand.lower() not in ("today", "now", "the", "celsius", "fahrenheit"):
+            if city_cand and city_cand.lower() not in (
+                "today", "tomorrow", "tonight", "now", "the", "celsius", "fahrenheit",
+                "rain", "weather", "forecast", "temperature", "conditions", "general",
+            ):
                 return city_cand
 
         # Fallback stripping of common filler and query terms
         cleaned = re.sub(
-            r"(?i)\b(?:what(?:\'s|\s+is)?|how(?:\'s|\s+is)?|tell\s+me(?:\s+about)?|the|current|live|weather|temperature|forecast|today(?:\'s)?|right\s+now|now|currently|please|in|at|for)\b",
-            "",
+            r"(?i)\b(?:what(?:'s|\s+is)?|how(?:'s|\s+is)?|tell\s+me(?:\s+about)?|check|get|show|give\s+me|"
+            r"will\s+it|is\s+it|are|the|a|an|my|current|live|local|hourly|daily|weekly|"
+            r"weather|temperature|forecast|rain|raining|rainfall|probability|chance|precipitation|"
+            r"conditions|condition|humidity|wind|speed|today(?:'s)?|tomorrow(?:'s)?|tonight(?:'s)?|"
+            r"right\s+now|now|currently|outside|please|of|in|at|for|likely)\b",
+            " ",
             raw_input,
         )
         cleaned = re.sub(r"[\'\"?.,!:]", " ", cleaned)
@@ -186,13 +230,13 @@ class OpenMeteoWeatherService:
                     f"- Model Observation Time: {obs_time} ({tz})\n"
                     f"- Retrieval Timestamp: {now_timestamp}\n"
                     f"- Coordinates: {lat:.4f}°N, {lon:.4f}°E (Timezone: {tz})\n\n"
-                    f"## Current Observations:\n"
+                    f"## Current Observed Conditions (NWP Assimilation at {obs_time} {tz}):\n"
                     f"- Current Temperature: {temp_now} °C\n"
                     f"- Feels-Like Temperature: {feels_like} °C\n"
-                    f"- Weather Condition: {condition}\n"
+                    f"- Current Sky/Weather Condition: {condition}\n"
                     f"- Relative Humidity: {humidity}%\n"
                     f"- Wind Speed & Direction: {wind_speed} km/h from {wind_compass} ({wind_dir_deg}°)\n\n"
-                    f"## Today's Forecast Projections:\n"
+                    f"## Forecast Projections (Today & Upcoming Hours — Model Forecast):\n"
                     f"- Forecast High: {temp_max} °C\n"
                     f"- Forecast Low: {temp_min} °C\n"
                     f"- Rain Chance / Precipitation Probability: {rain_prob}%\n"

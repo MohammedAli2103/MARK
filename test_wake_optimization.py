@@ -78,7 +78,13 @@ class TestWakeOptimization(unittest.TestCase):
         else:
             audio_16k = audio.astype(np.float32)
 
-        pcm = (audio_16k * 32767.0).clip(-32768, 32767).astype(np.int16)
+        # Append 1.0s of continuous-stream trailing silence frames so openWakeWord's
+        # sliding acoustic lookahead window can complete aligned inference (matching live mic behavior)
+        trailing_silence = np.zeros(16000, dtype=np.int16)
+        pcm = np.concatenate([
+            (audio_16k * 32767.0).clip(-32768, 32767).astype(np.int16),
+            trailing_silence,
+        ])
         detected = False
         latencies = []
 
