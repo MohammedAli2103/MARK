@@ -3,621 +3,297 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#04070D">
-  <title>Mark — Holo Table (v3)</title>
+  <meta name="theme-color" content="#0C0E14">
+  <title>Mark 2.0 — Personal AI Operator</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%239478FF'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='sans-serif' font-weight='bold' font-size='18' fill='white'%3EM%3C/text%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Fira+Code:wght@400;500;600&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/styles.css">
-  <link rel="stylesheet" href="/workspace.css">
   <link rel="stylesheet" href="/vendor/highlight-github-dark.min.css">
   <link rel="stylesheet" href="/vendor/katex.min.css">
 </head>
+<body class="mark-body">
+  <div id="srLive" class="sr-only" aria-live="polite"></div>
 
-<body data-state="idle" data-mode="chat">
-  <div id="live" class="sr" aria-live="polite"></div>
-
-  <!-- Header -->
-  <header>
-    <div class="brand">
-      <b>MARK<i>.</i></b>
-      <span>AUTONOMOUS NEURAL INTERFACE</span>
-    </div>
-    <nav class="mode-switch" id="modeSwitch" aria-label="Application mode">
-      <button type="button" class="mode-btn active" id="modeChatBtn" data-mode="chat" aria-pressed="true">Chat</button>
-      <button type="button" class="mode-btn" id="modeWorkspaceBtn" data-mode="workspace" aria-pressed="false">Workspace</button>
-    </nav>
-    <div class="wake" id="hdrWake">WAKE WORD · <strong>“HEY MARK”</strong></div>
-    <div class="pill connecting" id="conn"><i></i><span id="connTxt">CONNECTING</span></div>
-    <div class="hdr-right" id="chatHeaderControls">
-      <button class="toggle" id="headphonesBtn" type="button" aria-pressed="false" title="Toggle Headphones Mode (less aggressive echo suppression when wearing headphones)">
-        <span class="sw"></span>HEADPHONES
-      </button>
-      <button class="toggle" id="alwaysSearchBtn" type="button" aria-pressed="false" title="Force live web search for every turn">
-        <span class="sw"></span>ALWAYS SEARCH
-      </button>
-      <button class="toggle" id="hf" type="button" aria-pressed="true" title="Toggle Hands-Free Wake Word Mode">
-        <span class="sw"></span>HANDS-FREE
-      </button>
-      <button class="ghost" id="opBriefingBtn" type="button" title="Open Mark 2.0 Daily Briefing">BRIEFING</button>
-      <button class="ghost" id="opHubBtn" type="button" title="Open Mark 2.0 Operator Hub (Tasks, Alerts, Controls)">
-        OPERATOR <span id="opHubBadge" class="op-badge" hidden>0</span>
-      </button>
-      <button class="ghost op-estop-hdr" id="opEmergencyStopBtn" type="button" title="Emergency Stop all automation">E-STOP</button>
-      <button class="ghost" id="clear" type="button" title="Clear conversation history">CLEAR LOG</button>
-    </div>
-  </header>
-
-  <!-- 3-Column Main Stage -->
-  <main>
-    <!-- Left Column: User Input & Conversation History -->
-    <section class="col col-you" aria-label="You">
-      <div class="col-header">
-        <span class="tag" id="youTag">YOU</span>
-        <span class="meta" id="youCount">0 TURNS</span>
+  <div class="app-shell" id="appShell">
+    <!-- Collapsible Left Sidebar -->
+    <aside class="sidebar" id="appSidebar" aria-label="Primary Navigation">
+      <div class="sidebar-head">
+        <button type="button" class="brand-btn" id="brandHomeBtn" title="Mark 2.0 Dashboard">
+          <span class="brand-orb">M</span>
+          <span class="brand-copy">
+            <strong>MARK <i>2.0</i></strong>
+            <small>Personal AI Operator</small>
+          </span>
+        </button>
+        <button type="button" class="icon-btn sidebar-collapse-btn" id="sidebarCollapseBtn" title="Collapse / Expand Sidebar" aria-label="Toggle sidebar">
+          <span data-icon="panel-left" data-size="17"></span>
+        </button>
       </div>
 
-      <!-- Scrollable User Turns Feed -->
-      <div class="conversation-stream" id="youStream"></div>
+      <nav class="sidebar-nav" id="sidebarNav">
+        <button type="button" class="nav-item active" data-page="dashboard" data-tooltip="Dashboard">
+          <span class="nav-ico" data-icon="layout-dashboard" data-size="18"></span>
+          <span class="nav-label">Dashboard</span>
+        </button>
+        <button type="button" class="nav-item" data-page="chat" data-tooltip="AI Chat">
+          <span class="nav-ico" data-icon="message-square" data-size="18"></span>
+          <span class="nav-label">AI Chat</span>
+        </button>
+        <button type="button" class="nav-item" data-page="tasks" data-tooltip="My Tasks">
+          <span class="nav-ico" data-icon="check-square" data-size="18"></span>
+          <span class="nav-label">My Tasks</span>
+          <span class="nav-badge" id="navTaskBadge" hidden>0</span>
+        </button>
+        <button type="button" class="nav-item" data-page="calendar" data-tooltip="Calendar">
+          <span class="nav-ico" data-icon="calendar" data-size="18"></span>
+          <span class="nav-label">Calendar</span>
+        </button>
+        <button type="button" class="nav-item" data-page="automations" data-tooltip="Automations">
+          <span class="nav-ico" data-icon="workflow" data-size="18"></span>
+          <span class="nav-label">Automations</span>
+        </button>
+        <button type="button" class="nav-item" data-page="desktop" data-tooltip="Desktop Control">
+          <span class="nav-ico" data-icon="monitor" data-size="18"></span>
+          <span class="nav-label">Desktop Control</span>
+        </button>
+        <button type="button" class="nav-item" data-page="browser" data-tooltip="Browser Operator">
+          <span class="nav-ico" data-icon="globe" data-size="18"></span>
+          <span class="nav-label">Browser Operator</span>
+        </button>
+        <button type="button" class="nav-item" data-page="files" data-tooltip="Files & Documents">
+          <span class="nav-ico" data-icon="folder" data-size="18"></span>
+          <span class="nav-label">Files & Documents</span>
+        </button>
+        <button type="button" class="nav-item" data-page="models" data-tooltip="AI Models">
+          <span class="nav-ico" data-icon="cpu" data-size="18"></span>
+          <span class="nav-label">AI Models</span>
+        </button>
+        <button type="button" class="nav-item" data-page="history" data-tooltip="Activity History">
+          <span class="nav-ico" data-icon="history" data-size="18"></span>
+          <span class="nav-label">Activity History</span>
+        </button>
+        <button type="button" class="nav-item" data-page="settings" data-tooltip="Settings">
+          <span class="nav-ico" data-icon="settings" data-size="18"></span>
+          <span class="nav-label">Settings</span>
+        </button>
+      </nav>
 
-      <!-- Live Speech Capture Card (Shown during active voice recognition) -->
-      <div class="live-capture-card" id="liveCaptureCard" hidden>
-        <div class="card-header">
-          <span class="status-dot pulsing cyan"></span>
-          <span class="card-title" id="captureTitle">LISTENING</span>
-        </div>
-        <p class="you-text live-text" id="liveTranscript">
-          <span class="tent" id="liveTent"></span><span class="caret"></span>
-        </p>
-        <div class="row capture-actions">
-          <button class="btn primary btn-sm" id="stopListen" type="button">■ Stop listening</button>
-          <button class="btn btn-sm" id="cancelListen" type="button">Cancel</button>
-        </div>
-      </div>
-    </section>
-
-    <!-- Center Stage: Holographic Core -->
-    <section class="stage" aria-label="Mark core">
-      <svg id="holo" viewBox="0 0 1000 700" role="img" aria-label="Mark's holographic core" preserveAspectRatio="xMidYMid meet">
-        <defs>
-          <linearGradient id="fg" gradientUnits="userSpaceOnUse" x1="0" y1="330" x2="0" y2="700">
-            <stop offset="0" style="stop-color:var(--accent)" stop-opacity="0"/>
-            <stop offset="1" style="stop-color:var(--accent)" stop-opacity=".42"/>
-          </linearGradient>
-          <linearGradient id="beamg" x1="0" y1="1" x2="0" y2="0">
-            <stop offset="0" style="stop-color:var(--accent)" stop-opacity=".4"/>
-            <stop offset="1" style="stop-color:var(--accent)" stop-opacity="0"/>
-          </linearGradient>
-          <radialGradient id="aura">
-            <stop offset=".5" style="stop-color:var(--accent)" stop-opacity=".14"/>
-            <stop offset="1" style="stop-color:var(--accent)" stop-opacity="0"/>
-          </radialGradient>
-          <radialGradient id="sph" cx="40%" cy="35%" r="70%">
-            <stop offset="0" style="stop-color:var(--accent)" stop-opacity=".3"/>
-            <stop offset="1" style="stop-color:var(--accent)" stop-opacity=".02"/>
-          </radialGradient>
-          <radialGradient id="halo">
-            <stop offset=".2" style="stop-color:var(--accent)" stop-opacity=".6"/>
-            <stop offset="1" style="stop-color:var(--accent)" stop-opacity="0"/>
-          </radialGradient>
-          <radialGradient id="pad">
-            <stop offset="0" style="stop-color:var(--accent)" stop-opacity=".4"/>
-            <stop offset="1" style="stop-color:var(--accent)" stop-opacity="0"/>
-          </radialGradient>
-          <linearGradient id="hz" x1="0" x2="1">
-            <stop offset="0" style="stop-color:var(--accent)" stop-opacity="0"/>
-            <stop offset=".5" style="stop-color:var(--accent)" stop-opacity=".7"/>
-            <stop offset="1" style="stop-color:var(--accent)" stop-opacity="0"/>
-          </linearGradient>
-        </defs>
-
-        <!-- Ambient aura glow -->
-        <circle cx="500" cy="250" r="330" fill="url(#aura)"/>
-
-        <!-- Perspective ground grid -->
-        <g id="floor"></g>
-        <rect x="0" y="328" width="1000" height="3" fill="url(#hz)"/>
-
-        <!-- Hologram projection pad -->
-        <ellipse cx="500" cy="520" rx="340" ry="82" fill="url(#pad)"/>
-        <path id="beam" d="M390 520H610L560 400H440Z" fill="url(#beamg)"/>
-        <g id="parts"></g>
-        <g id="padrings"></g>
-        <path id="bars" d=""/>
-
-        <!-- Central Holographic Core Sphere -->
-        <g id="sphere">
-          <g id="lat"></g>
-          <g id="meridians"></g>
-          <circle class="ring" cx="500" cy="250" r="140" stroke-width="2" stroke-opacity=".95"/>
-          <circle class="ring" cx="500" cy="250" r="150" stroke-opacity=".3" stroke-dasharray="1 7"/>
-          <circle cx="500" cy="250" r="140" fill="url(#sph)"/>
-          <g id="mesh"></g>
-          <circle cx="500" cy="250" r="56" fill="url(#halo)"/>
-          <circle cx="500" cy="250" r="18" fill="#EAFBFF"/>
-          <!-- Central Mark Monogram Glyph -->
-          <path d="M493 257V243L500 250L507 243V257" fill="none" stroke="#04121C" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
-          <path id="spikes" d=""/>
-          <ellipse class="ring" cx="500" cy="250" rx="210" ry="44" transform="rotate(-24 500 250)" stroke-opacity=".4" stroke-dasharray="2 6"/>
-          <ellipse class="ring" cx="500" cy="250" rx="196" ry="38" transform="rotate(20 500 250)" stroke-opacity=".4"/>
-        </g>
-
-        <!-- Mode-Specific Hologram Overlays -->
-        <g id="think"></g>
-        <g id="prog"></g>
-        <path class="ring" d="M200 520A300 70 0 0 0 800 520" stroke-opacity=".8" stroke-width="2"/>
-        <g id="nodes"></g>
-      </svg>
-
-      <!-- Status Readout -->
-      <div class="status">
-        <b id="label">STANDBY</b>
-        <span id="sub">Waiting for “Hey Mark”</span>
-      </div>
-
-      <!-- Live Voice Pipeline Telemetry -->
-      <ol class="pipe" aria-label="Voice pipeline">
-        <li data-stage="stt" id="pipeStt"><small>Voice input</small><b id="pipeSttText">Whisper small</b><em>● ACTIVE</em></li>
-        <li data-stage="web" id="pipeWeb"><small>Live search · web</small><b id="pipeWebText">DuckDuckGo</b><em>● ACTIVE</em></li>
-        <li data-stage="llm" id="pipeLlm"><small>AI engine · local</small><b id="pipeLlmText">Qwen 3.5 4B</b><em>● ACTIVE</em></li>
-        <li data-stage="tts" id="pipeTts"><small>Voice synthesis · neural</small><b id="pipeTtsText">Kokoro 82M</b><em>● ACTIVE</em></li>
-      </ol>
-    </section>
-
-    <!-- Right Column: Mark Response History & Real-Time Status -->
-    <section class="col col-mark" aria-label="Mark">
-      <div class="col-header">
-        <span class="tag" id="markTag">MARK</span>
-        <span class="meta" id="markMeta">LOCAL CORE</span>
-      </div>
-
-      <!-- Scrollable Assistant Responses Feed -->
-      <div class="conversation-stream" id="markStream"></div>
-
-      <!-- Live Search Card (Shown while Mark is retrieving live web intelligence) -->
-      <div class="live-card search-card" id="liveSearchCard" hidden>
-        <div class="card-header">
-          <span class="status-dot pulsing cyan"></span>
-          <span id="searchCardTitle">SEARCHING THE WEB</span>
-        </div>
-        <p class="card-desc" id="searchCardDesc">Pulling live intelligence from the internet…</p>
-        <div class="search-progress-bar"><div class="search-progress-fill"></div></div>
-      </div>
-
-      <!-- Live Reasoning Card (Shown while LLM is generating) -->
-      <div class="live-card thinking-card" id="liveThinkingCard" hidden>
-        <div class="card-header">
-          <span class="status-dot pulsing cyan"></span>
-          <span>MARK IS REASONING</span>
-        </div>
-        <div class="mark-text dots">···</div>
-        <div class="row">
-          <button class="btn amber btn-sm" id="stopThink" type="button">■ Stop</button>
-        </div>
-      </div>
-
-      <!-- Live Speaking Card (Shown while Kokoro audio is playing) -->
-      <div class="live-card speaking-card" id="liveSpeakingCard" hidden>
-        <div class="card-header">
-          <span class="status-dot pulsing gold"></span>
-          <span id="speakingStatusText">VOICE SYNTHESIS ACTIVE</span>
-        </div>
-        <div class="row">
-          <button class="btn amber btn-sm" id="interrupt" type="button">■ Interrupt (Space)</button>
-        </div>
-      </div>
-
-      <!-- Live Offline Card (Shown if backend server disconnects or recovers) -->
-      <div class="live-card offline-card" id="liveOfflineCard" hidden>
-        <div class="card-header">
-          <span class="status-dot red" id="offlineStatusDot"></span>
-          <span id="offlineTitle">CONNECTION LOST</span>
-        </div>
-        <p class="card-desc" id="offlineDesc">Unable to connect to the Mark backend service on 127.0.0.1:8765.</p>
-        
-        <!-- Live Recovery Progress Spinner & Bar -->
-        <div class="recovery-progress" id="recoveryProgress" hidden>
-          <div class="recovery-bar"></div>
-        </div>
-
-        <!-- Failure Diagnostics Details View -->
-        <div class="diagnostic-box" id="offlineDiagnostics" hidden>
-          <div class="diagnostic-header">
-            <span class="diagnostic-tag" id="diagnosticCategory">SYSTEM DIAGNOSTICS</span>
-            <button class="btn-copy-diag" id="copyDiagBtn" type="button" title="Copy diagnostic logs">COPY</button>
+      <div class="sidebar-foot">
+        <div class="conn-card" id="sidebarConnCard">
+          <span class="status-dot" id="sidebarConnDot"></span>
+          <div class="conn-meta">
+            <strong id="sidebarConnText">Connecting…</strong>
+            <small id="sidebarModelText">qwen3.5:4b</small>
           </div>
-          <div class="diagnostic-summary" id="diagnosticSummary"></div>
-          <div class="diagnostic-remediation" id="diagnosticRemediation"></div>
-          <pre class="diagnostic-logs" id="diagnosticLogs"></pre>
-        </div>
-
-        <div class="row">
-          <button class="btn primary btn-sm" id="reconnect" type="button">Reconnect</button>
-          <button class="btn plain btn-sm" id="toggleDiagBtn" type="button" hidden>Diagnostics</button>
         </div>
       </div>
+    </aside>
 
-      <!-- Task Timeline -->
-      <ol class="task" id="task" hidden></ol>
-
-      <!-- Permission Authorization Dialogue -->
-      <div id="perm" hidden>
-        <div class="meta" id="permInfo">Authorization required</div>
-        <div class="row">
-          <button class="btn warn" id="permAllowOnce" type="button">Allow once</button>
-          <button class="btn plain" id="permAllowTask" type="button">Allow for this task</button>
-          <button class="btn plain" id="permDeny" type="button">Deny</button>
+    <!-- Main Column -->
+    <div class="main-wrap">
+      <!-- Top Navigation Bar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" class="icon-btn mobile-menu-btn" id="mobileMenuBtn" aria-label="Open menu">
+            <span data-icon="panel-left" data-size="18"></span>
+          </button>
+          <div class="page-heading">
+            <h1 id="topPageTitle">Dashboard</h1>
+            <span class="page-subtitle" id="topPageSubtitle">Personal AI Operating Environment</span>
+          </div>
         </div>
-      </div>
-    </section>
-  </main>
 
-  <!-- Drag & Drop Upload Overlay -->
-  <div id="dropOverlay" class="drop-overlay" aria-hidden="true">
-    <div class="drop-overlay-box">
-      <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-        <polyline points="17 8 12 3 7 8"/>
-        <line x1="12" y1="3" x2="12" y2="15"/>
-      </svg>
-      <p>Drop documents or images to attach</p>
-      <span>PDFs, PPTX, Code, Images (up to 50MB)</span>
+        <div class="topbar-center">
+          <button type="button" class="global-search-trigger" id="globalSearchBtn" title="Search & Commands (Ctrl+K)">
+            <span data-icon="search" data-size="15"></span>
+            <span>Search pages, tasks, files, commands…</span>
+            <kbd>Ctrl+K</kbd>
+          </button>
+        </div>
+
+        <div class="topbar-right">
+          <button type="button" class="pill-btn estop-btn" id="topEstopBtn" title="Emergency Stop all autonomous actions">
+            <span data-icon="shield-alert" data-size="15"></span>
+            <span id="topEstopLabel">E-STOP</span>
+          </button>
+
+          <div class="notif-wrap">
+            <button type="button" class="icon-btn" id="topNotifBtn" title="Notifications & Approvals" aria-label="Notifications">
+              <span data-icon="bell" data-size="18"></span>
+              <span class="bell-badge" id="topNotifBadge" hidden>0</span>
+            </button>
+            <div class="notif-popover glass-panel" id="notifPopover" hidden>
+              <div class="popover-head">
+                <strong>Notifications & Approvals</strong>
+                <button type="button" class="text-btn" id="markAllReadBtn">Mark all read</button>
+              </div>
+              <div class="popover-body" id="notifPopoverBody"></div>
+            </div>
+          </div>
+
+          <div class="conn-pill" id="topConnPill" title="Mark Backend Connection Status">
+            <span class="status-dot" id="topConnDot"></span>
+            <span id="topConnLabel">Checking</span>
+          </div>
+
+          <button type="button" class="profile-chip" id="topProfileBtn" title="User Profile & Settings">
+            <span class="avatar" id="topAvatar">U</span>
+            <span class="profile-name" id="topProfileName">Mark User</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Main Screen Viewport -->
+      <main class="page-viewport" id="pageViewport">
+        <section class="page-view active" id="view-dashboard" data-page-view="dashboard"></section>
+        <section class="page-view" id="view-chat" data-page-view="chat" hidden></section>
+        <section class="page-view" id="view-tasks" data-page-view="tasks" hidden></section>
+        <section class="page-view" id="view-calendar" data-page-view="calendar" hidden></section>
+        <section class="page-view" id="view-automations" data-page-view="automations" hidden></section>
+        <section class="page-view" id="view-desktop" data-page-view="desktop" hidden></section>
+        <section class="page-view" id="view-browser" data-page-view="browser" hidden></section>
+        <section class="page-view" id="view-files" data-page-view="files" hidden></section>
+        <section class="page-view" id="view-models" data-page-view="models" hidden></section>
+        <section class="page-view" id="view-history" data-page-view="history" hidden></section>
+        <section class="page-view" id="view-settings" data-page-view="settings" hidden></section>
+      </main>
     </div>
   </div>
 
-  <!-- Footer / Command Input -->
-  <footer>
-    <div id="uploadProgressBar" class="upload-progress-bar"><div id="uploadProgressFill" class="upload-progress-fill"></div></div>
-    <div id="attachedFiles" class="attached-files-tray" aria-live="polite"></div>
-    <form id="form" autocomplete="off">
-      <input type="file" id="fileInput" multiple style="display:none" accept=".pdf,.pptx,.ppt,.png,.jpg,.jpeg,.webp,.bmp,.txt,.py,.js,.ts,.html,.css,.json,.md,.csv,.c,.cpp,.h,.rs,.go,.sh,.yaml,.yml,.sql">
-      <button type="button" id="attachBtn" aria-label="Attach documents or images" title="Attach documents or images (PDF, PPTX, Code, Images)">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
-        </svg>
-      </button>
-      <textarea id="msg" rows="1" aria-label="Message Mark" placeholder="Say “Hey Mark”, ask about an attached file, or type here…"></textarea>
-      <button type="submit" id="sendBtn" aria-label="Send message" title="Send message (Enter)">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <line x1="22" y1="2" x2="11" y2="13"/>
-          <polygon points="22 2 15 22 11 13 2 9 22 2"/>
-        </svg>
-      </button>
-      <button type="button" id="mic" aria-label="Start listening" title="Start listening (Voice input)">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-          <rect x="9" y="3" width="6" height="12" rx="3"/>
-          <path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>
-        </svg>
-      </button>
-    </form>
-    <p class="hints">Enter send · Shift+Enter new line · Drag & drop or attach files · Space interrupt · Esc cancel</p>
-  </footer>
-
-  <!-- Dedicated Agentic Workspace IDE Shell (Hidden by default until user switches to Workspace mode) -->
-  <section id="workspaceShell" class="ws-shell" aria-label="Mark Agentic Workspace" hidden>
-    <!-- Workspace Context & Controls Strip -->
-    <div class="ws-topbar">
-      <div class="ws-top-left">
-        <select id="wsSelect" class="ws-select" aria-label="Select workspace"></select>
-        <button type="button" id="wsAddFolderBtn" class="ws-btn ws-btn-primary">+ Add Workspace</button>
-        <button type="button" id="wsAddPathBtn" class="ws-btn" title="Register folder by path">Path…</button>
-        <span class="ws-badge ws-badge-trusted" id="wsTrustBadge">TRUSTED WORKSPACE</span>
-        <span class="ws-badge ws-badge-git" id="wsGitBadge" hidden>git: main</span>
+  <!-- Global Command Palette (Ctrl + K) -->
+  <div class="modal-backdrop" id="cmdPaletteModal" hidden>
+    <div class="cmd-palette glass-panel" role="dialog" aria-modal="true" aria-label="Command Palette">
+      <div class="cmd-input-row">
+        <span data-icon="command" data-size="16"></span>
+        <input type="text" id="cmdPaletteInput" placeholder="Type a page, task, file, app shortcut, or automation…" autocomplete="off">
+        <kbd>ESC</kbd>
       </div>
-      <div class="ws-top-right">
-        <span class="ws-task-pill" id="wsRunningIndicator">IDLE</span>
-        <button type="button" id="wsToggleAgentBtn" class="ws-btn" title="Toggle Mark Agent Panel">Agent</button>
-        <button type="button" id="wsToggleBottomBtn" class="ws-btn" title="Toggle Terminal / Bottom Panel">Terminal</button>
-        <button type="button" id="wsSettingsBtn" class="ws-btn" title="Workspace Intelligence, Memory & Approvals">Memory / Tools</button>
+      <div class="cmd-results" id="cmdPaletteResults"></div>
+    </div>
+  </div>
+
+  <!-- Task Create / Edit Modal -->
+  <div class="modal-backdrop" id="taskModal" hidden>
+    <div class="modal-card glass-panel" role="dialog" aria-modal="true" aria-label="Task Editor">
+      <div class="modal-head">
+        <h3 id="taskModalTitle">New Task</h3>
+        <button type="button" class="icon-btn" id="taskModalClose"><span data-icon="x" data-size="18"></span></button>
       </div>
-    </div>
-
-    <div class="ws-page-wrap">
-      <!-- SECTION A: Workspace IDE (.ws-mock matching design reference) -->
-      <div class="ws-mock">
-        <div class="ws-panes" id="wsPanesGrid">
-          <!-- 1. Left Column: Project Explorer -->
-          <aside class="ws-explorer" aria-label="Project explorer">
-            <div class="ws-cap-row">
-              <span class="ws-cap">PROJECT EXPLORER</span>
-              <div class="ws-pane-actions">
-                <button type="button" id="wsNewFileBtn" title="New file">+File</button>
-                <button type="button" id="wsNewDirBtn" title="New folder">+Dir</button>
-                <button type="button" id="wsRefreshTreeBtn" title="Refresh project">↻</button>
-              </div>
-            </div>
-            <div class="ws-search-box">
-              <input type="search" id="wsSearchInput" placeholder="Search files, symbols, text…" aria-label="Search workspace">
-            </div>
-            <div id="wsSearchResults" class="ws-search-results" hidden></div>
-            <div class="ws-section-label">RECENT</div>
-            <div id="wsRecentList" class="ws-recent-list"></div>
-            <div class="ws-section-label">FILES</div>
-            <div id="wsFileTree" class="ws-file-tree ws-tree" role="tree"></div>
-          </aside>
-
-          <!-- 2. Center Column: Monaco Code Editor + Integrated Terminal -->
-          <div class="ws-editor-col">
-            <div class="ws-tabs-bar" id="wsTabsBar" role="tablist">
-              <div id="wsEditorTabs" class="ws-editor-tabs"></div>
-              <div class="ws-editor-actions">
-                <button type="button" id="wsSaveFileBtn" class="ws-btn ws-btn-sm" title="Save file (Ctrl+S)">Save</button>
-                <button type="button" id="wsReadOnlyBtn" class="ws-btn ws-btn-sm" title="Toggle Read-only">RO: Off</button>
-                <button type="button" id="wsDiffModeBtn" class="ws-btn ws-btn-sm" title="View Git Diff">Diff</button>
-                <button type="button" id="wsRenameFileBtn" class="ws-btn ws-btn-sm" title="Rename active file">Rename</button>
-                <button type="button" id="wsDeleteFileBtn" class="ws-btn ws-btn-sm ws-btn-danger" title="Delete active file">Delete</button>
-              </div>
-            </div>
-
-            <div class="ws-editor-stage" id="wsEditorStage">
-              <div id="wsMonacoContainer" class="ws-monaco-container"></div>
-              <div id="wsFallbackEditorWrap" class="ws-fallback-editor" hidden>
-                <textarea id="wsFallbackTextarea" spellcheck="false" aria-label="Code editor"></textarea>
-              </div>
-              <div id="wsEmptyEditorState" class="ws-empty-editor">
-                <h3>Mark Workspace Editor</h3>
-                <p>Select a file in <strong>PROJECT EXPLORER</strong> to inspect or edit in Monaco, or send a task to <strong>Talk to Mark</strong> below.</p>
-              </div>
-            </div>
-
-            <div class="ws-resize-handle" id="wsBottomResize" title="Drag to resize terminal panel"></div>
-
-            <!-- Integrated Terminal & Tool Tabs (Inside Center Column) -->
-            <section class="ws-terminal-panel ws-bottom" id="wsBottomPanel" aria-label="Integrated Terminal">
-              <div class="ws-bottom-tabs">
-                <button type="button" class="ws-btab active" data-tab="terminal">TERMINAL</button>
-                <button type="button" class="ws-btab" data-tab="problems">PROBLEMS <span id="wsProblemsCount" class="ws-tab-count">0</span></button>
-                <button type="button" class="ws-btab" data-tab="build">BUILD</button>
-                <button type="button" class="ws-btab" data-tab="tests">TESTS</button>
-                <button type="button" class="ws-btab" data-tab="logs">LOGS</button>
-                <button type="button" class="ws-btab" data-tab="git">GIT</button>
-                <button type="button" class="ws-btab" data-tab="preview">PREVIEW</button>
-                <button type="button" id="wsCollapseBottomBtn" class="ws-btn ws-btn-sm ws-btab-collapse">Collapse</button>
-              </div>
-
-              <div class="ws-bottom-body">
-                <!-- Terminal Pane -->
-                <div class="ws-bpane active" data-pane="terminal">
-                  <div class="ws-term-toolbar">
-                    <select id="wsTermSessionSelect" class="ws-select ws-select-sm" aria-label="Terminal session"></select>
-                    <button type="button" id="wsNewTermBtn" class="ws-btn ws-btn-sm">+ Session</button>
-                    <input type="text" id="wsTermInput" class="ws-term-input" placeholder="Shell command only (e.g. npm run dev, pytest, git status) — ask Mark below for tasks ↓">
-                    <label class="ws-chk"><input type="checkbox" id="wsTermServerChk"> Server</label>
-                    <button type="button" id="wsTermRunBtn" class="ws-btn ws-btn-primary ws-btn-sm">Run Cmd</button>
-                    <button type="button" id="wsTermStopBtn" class="ws-btn ws-btn-danger ws-btn-sm">Stop</button>
-                  </div>
-                  <div class="ws-term-metabar" id="wsTermMetaBar">
-                    <span><strong>Cmd:</strong> <code id="wsTermLastCmd">—</code></span>
-                    <span><strong>CWD:</strong> <code id="wsTermLastCwd">—</code></span>
-                    <span><strong>Status:</strong> <span id="wsTermLastStatus" class="ws-term-status">IDLE</span></span>
-                    <span><strong>Exit:</strong> <code id="wsTermLastExit">—</code></span>
-                  </div>
-                  <div id="wsTermNlNotice" class="ws-term-nl-notice" hidden>
-                    <span id="wsTermNlText">That looks like a task instruction, not a shell command.</span>
-                    <button type="button" id="wsTermSendToAgentBtn" class="ws-btn ws-btn-primary ws-btn-sm">Send to Talk to Mark ↓</button>
-                  </div>
-                  <pre id="wsTermOutput" class="ws-console"></pre>
-                </div>
-
-                <!-- Problems Pane -->
-                <div class="ws-bpane" data-pane="problems">
-                  <div id="wsProblemsList" class="ws-list-pane">No problems detected.</div>
-                </div>
-
-                <!-- Build Output Pane -->
-                <div class="ws-bpane" data-pane="build">
-                  <pre id="wsBuildOutput" class="ws-console">No build output yet.</pre>
-                </div>
-
-                <!-- Test Results Pane -->
-                <div class="ws-bpane" data-pane="tests">
-                  <div id="wsTestResultsPane" class="ws-list-pane">No verification/test runs yet.</div>
-                </div>
-
-                <!-- Execution Logs Pane -->
-                <div class="ws-bpane" data-pane="logs">
-                  <div id="wsExecLogsPane" class="ws-list-pane">No workspace audit/execution entries yet.</div>
-                </div>
-
-                <!-- Git Changes Pane -->
-                <div class="ws-bpane" data-pane="git">
-                  <div class="ws-git-toolbar">
-                    <select id="wsGitBranchSelect" class="ws-select ws-select-sm" aria-label="Git branch"></select>
-                    <button type="button" id="wsGitRefreshBtn" class="ws-btn ws-btn-sm">Refresh</button>
-                    <input type="text" id="wsGitCommitMsg" class="ws-term-input" placeholder="Commit message…">
-                    <button type="button" id="wsGitCommitBtn" class="ws-btn ws-btn-primary ws-btn-sm">Commit</button>
-                    <button type="button" id="wsGitPullBtn" class="ws-btn ws-btn-sm">Pull</button>
-                    <button type="button" id="wsGitPushBtn" class="ws-btn ws-btn-sm">Push</button>
-                  </div>
-                  <div id="wsGitChangesList" class="ws-list-pane">Select a Git repository to inspect changes and commit history.</div>
-                </div>
-
-                <!-- Live App Preview Pane -->
-                <div class="ws-bpane" data-pane="preview">
-                  <div class="ws-preview-bar">
-                    <span id="wsPreviewStatus">No verified dev server running.</span>
-                    <input type="text" id="wsPreviewUrlInput" readonly class="ws-term-input" placeholder="http://127.0.0.1:...">
-                    <button type="button" id="wsPreviewReloadBtn" class="ws-btn ws-btn-sm">Reload</button>
-                  </div>
-                  <iframe id="wsPreviewFrame" class="ws-preview-frame" title="Application Preview" sandbox="allow-scripts allow-forms allow-same-origin"></iframe>
-                </div>
-              </div>
-            </section>
-          </div>
-
-          <!-- 3. Right Column: Mark Agent Panel (Orb + Task Card + Vertical Execution Timeline + Current Action) -->
-          <aside class="ws-agent" id="wsAgentSidebar" aria-label="Mark Agent">
-            <div class="ws-agenttitle">
-              <span class="ws-orb"></span>
-              <span>MARK AGENT</span>
-              <span class="ws-agent-right">
-                <span class="ws-agent-elapsed" id="wsAgentElapsed">0.0s</span>
-                <span class="ws-agent-state-txt" id="wsAgentStateLabel">READY</span>
-              </span>
-            </div>
-
-            <div class="ws-task-card" id="wsAgentStatusCard">
-              <b id="wsTaskTitle">Awaiting workspace task</b>
-              <div class="ws-task-sub" id="wsTaskMeta">Select a project folder & instruct Mark below</div>
-              <div class="ws-agent-meta-grid">
-                <div><small>Inspected</small><span id="wsFilesInspectedCount">0</span></div>
-                <div><small>Modified</small><span id="wsFilesModifiedCount">0</span></div>
-                <div><small>Verified</small><span id="wsVerificationBadge" class="ws-verify-pill not-run">NOT RUN</span></div>
-              </div>
-            </div>
-
-            <div class="ws-cap-row">
-              <span class="ws-cap">EXECUTION TIMELINE</span>
-              <span class="ws-progress-label" id="wsProgressLabel">0/0 steps</span>
-            </div>
-
-            <!-- Plan Step Summary Pills -->
-            <div class="ws-agent-plan" id="wsPlanStepsList"></div>
-
-            <!-- Vertical Expandable Live Execution Timeline -->
-            <div id="wsActivityFeed" class="ws-steps ws-activity-feed" aria-live="polite">
-              <div class="ws-step"><span class="ws-step-title muted">Waiting for task execution…</span><small>Real-time SSE steps & expandable details will stream here.</small></div>
-            </div>
-
-            <!-- Proportional Genuine Step Progress Bar -->
-            <div class="ws-progress" title="Completed backend plan steps">
-              <i id="wsProgressFill" style="width:0%"></i>
-            </div>
-
-            <!-- Current Action & Clickable File Activity Card -->
-            <div class="ws-activity-card">
-              <div class="ws-activity-hdr">
-                <span>CURRENT ACTION</span>
-                <span class="ws-live-tag" id="wsLiveTag">IDLE</span>
-              </div>
-              <b id="wsCurrentStep">Ready</b>
-              <div class="ws-next-action muted" id="wsNextAction">Await instructions</div>
-              <div id="wsFileActivityChips" class="ws-file-chips"></div>
-            </div>
-          </aside>
+      <form id="taskModalForm" class="modal-form">
+        <input type="hidden" id="tmTaskId">
+        <label>Title<input type="text" id="tmTitle" required placeholder="e.g. Submit IoT Assignment"></label>
+        <label>Description<textarea id="tmDesc" rows="3" placeholder="Details, notes, links…"></textarea></label>
+        <div class="form-row-2">
+          <label>Priority
+            <select id="tmPriority">
+              <option value="critical">Critical</option>
+              <option value="high">High</option>
+              <option value="medium" selected>Medium</option>
+              <option value="low">Low</option>
+            </select>
+          </label>
+          <label>Status
+            <select id="tmStatus">
+              <option value="pending">Pending</option>
+              <option value="in_progress">In Progress</option>
+              <option value="waiting">Waiting</option>
+              <option value="completed">Completed</option>
+              <option value="cancelled">Cancelled</option>
+            </select>
+          </label>
         </div>
+        <div class="form-row-2">
+          <label>Deadline<input type="text" id="tmDeadline" placeholder="e.g. Friday, tomorrow, 2026-12-20 17:00"></label>
+          <label>Progress (%)<input type="number" id="tmProgress" min="0" max="100" value="0"></label>
+        </div>
+        <label>Dependencies (comma-separated task IDs)<input type="text" id="tmDeps" placeholder="ptask_xxx, ptask_yyy"></label>
+        <label>Reminder Note<input type="text" id="tmReminderNote" placeholder="Optional reminder note"></label>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" id="taskModalCancel">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Task</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Calendar Event Modal -->
+  <div class="modal-backdrop" id="eventModal" hidden>
+    <div class="modal-card glass-panel" role="dialog" aria-modal="true" aria-label="Calendar Event">
+      <div class="modal-head">
+        <h3 id="eventModalTitle">New Calendar Event</h3>
+        <button type="button" class="icon-btn" id="eventModalClose"><span data-icon="x" data-size="18"></span></button>
       </div>
-
-      <!-- SECTION B: Talk to Mark (Integrated Real Agent Chat inside Workspace Page) -->
-      <section class="ws-chatbox" aria-label="Talk to Mark Workspace Chat">
-        <div class="ws-chathead">
-          <div class="ws-chathead-left">
-            <span class="ws-chatorb"></span>
-            <div>
-              <strong>Talk to Mark</strong>
-              <small id="wsChatSubtitle">Workspace assistant · Orchestrator → Planner → Execution Controller (live backend)</small>
-            </div>
-          </div>
-          <div class="ws-chathead-right">
-            <label class="ws-chk"><input type="checkbox" id="wsAlwaysSearchChk"> Always Search</label>
-            <button type="button" id="wsPttBtn" class="ws-btn ws-btn-sm" title="Push-to-talk dictation (Whisper STT only; never auto-sends or uses TTS)">🎙 Dictate</button>
-            <span class="ws-chatmode">WORKSPACE MODE</span>
-          </div>
+      <form id="eventModalForm" class="modal-form">
+        <input type="hidden" id="emEventId">
+        <label>Event Title<input type="text" id="emTitle" required placeholder="e.g. Study Session / Project Review"></label>
+        <div class="form-row-2">
+          <label>Start (YYYY-MM-DD HH:MM)<input type="text" id="emStart" required placeholder="2026-12-16 14:00"></label>
+          <label>End (YYYY-MM-DD HH:MM)<input type="text" id="emEnd" placeholder="2026-12-16 15:00"></label>
         </div>
-
-        <div class="ws-chatmessages" id="wsAgentMessages" aria-live="polite">
-          <div class="msg markmsg">
-            <b>MARK</b>
-            <p>Ready to inspect, build, debug, run commands, and verify files inside your registered workspace. Tell me what you want to create or modify.</p>
-          </div>
+        <label>Location<input type="text" id="emLocation" placeholder="Optional room or link"></label>
+        <label>Description<textarea id="emDesc" rows="2" placeholder="Agenda or notes…"></textarea></label>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-danger" id="eventModalDelete" hidden>Delete</button>
+          <button type="button" class="btn btn-ghost" id="eventModalCancel">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Event</button>
         </div>
-
-        <form class="ws-chatcomposer" id="wsPromptForm">
-          <textarea id="wsPromptInput" rows="2" placeholder="Ask Mark to build, edit, research, debug, or verify in this workspace…" aria-label="Message Mark in Workspace"></textarea>
-          <div class="ws-composerfoot">
-            <span>Enter to send · Shift + Enter for a new line</span>
-            <button class="ws-sendbtn" id="wsSendPromptBtn" type="submit">Send to Mark ↗</button>
-          </div>
-        </form>
-      </section>
+      </form>
     </div>
+  </div>
 
-    <!-- Memory / Tools / Approvals Drawer Modal -->
-    <div id="wsInfoModal" class="ws-modal" hidden>
-      <div class="ws-modal-card">
-        <div class="ws-pane-hdr">
-          <span>WORKSPACE INTELLIGENCE, MEMORY & APPROVALS</span>
-          <button type="button" id="wsCloseModalBtn" class="ws-btn ws-btn-sm">Close</button>
-        </div>
-        <pre id="wsModalBody" class="ws-console"></pre>
+  <!-- Schedule Automation Modal -->
+  <div class="modal-backdrop" id="scheduleModal" hidden>
+    <div class="modal-card glass-panel" role="dialog" aria-modal="true" aria-label="Schedule Automation">
+      <div class="modal-head">
+        <h3>Schedule Automation</h3>
+        <button type="button" class="icon-btn" id="schedModalClose"><span data-icon="x" data-size="18"></span></button>
       </div>
+      <form id="schedModalForm" class="modal-form">
+        <label>Automation Name<input type="text" id="smName" required placeholder="e.g. Morning Daily Briefing"></label>
+        <div class="form-row-2">
+          <label>Job Type
+            <select id="smJobType">
+              <option value="operator_instruction">Operator Instruction</option>
+              <option value="daily_briefing">Daily Briefing</option>
+              <option value="reminder">Reminder Notification</option>
+            </select>
+          </label>
+          <label>Trigger
+            <select id="smTriggerType">
+              <option value="once">One-Time</option>
+              <option value="cron">Daily (Cron)</option>
+              <option value="interval">Interval</option>
+            </select>
+          </label>
+        </div>
+        <label>When / Schedule (e.g. "tomorrow", "2026-12-16 09:00", or interval seconds)<input type="text" id="smWhen" placeholder="tomorrow"></label>
+        <label>Instruction / Message<textarea id="smInstruction" rows="2" placeholder="e.g. Organize my downloads"></textarea></label>
+        <label class="chk-row"><input type="checkbox" id="smActiveSession"> Requires active unlocked Windows desktop session</label>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" id="schedModalCancel">Cancel</button>
+          <button type="submit" class="btn btn-primary">Create Schedule</button>
+        </div>
+      </form>
     </div>
-  </section>
+  </div>
 
-  <!-- Mark 2.0 Operator Slide-Over Drawer -->
-  <aside id="operatorDrawer" class="op-drawer" aria-label="Mark 2.0 Operator Hub" hidden>
-    <div class="op-drawer-head">
-      <strong>MARK 2.0 // PERSONAL OPERATOR HUB</strong>
-      <button type="button" id="opCloseBtn" class="ghost">CLOSE</button>
-    </div>
-    <nav class="op-tabs" aria-label="Operator sections">
-      <button type="button" class="op-tab-btn active" data-tab="tasks">Tasks & Deadlines</button>
-      <button type="button" class="op-tab-btn" data-tab="briefing">Daily Briefing</button>
-      <button type="button" class="op-tab-btn" data-tab="alerts">Alerts & Approvals</button>
-      <button type="button" class="op-tab-btn" data-tab="control">Control & Audit</button>
-    </nav>
-    <div class="op-drawer-body">
-      <section id="opPanelTasks">
-        <div id="opTasksSummary" class="op-summary"></div>
-        <form id="opAddTaskForm" class="op-form">
-          <input id="opTaskTitle" type="text" placeholder="New task or responsibility…" required>
-          <input id="opTaskDeadline" type="text" placeholder="Deadline (e.g. Friday, tomorrow)">
-          <select id="opTaskPriority">
-            <option value="high">High</option>
-            <option value="medium" selected>Medium</option>
-            <option value="critical">Critical</option>
-            <option value="low">Low</option>
-          </select>
-          <button type="submit" class="op-btn">Add Task</button>
-        </form>
-        <div id="opTasksList"></div>
-      </section>
-      <section id="opPanelBriefing" hidden>
-        <div id="opBriefingBody" class="op-briefing"></div>
-      </section>
-      <section id="opPanelAlerts" hidden>
-        <h4>Pending Confirmations</h4>
-        <div id="opApprovalsList"></div>
-        <h4>Notifications</h4>
-        <div id="opNotificationsList"></div>
-      </section>
-      <section id="opPanelControl" hidden>
-        <div id="opControlBody"></div>
-      </section>
-    </div>
-  </aside>
-
-  <!-- Syntax Highlighting Engine -->
   <script src="/vendor/highlight.min.js"></script>
-  <script>
-    if (typeof hljs === 'undefined') {
-      var s = document.createElement('script');
-      s.src = 'https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js';
-      document.head.appendChild(s);
-    }
-  </script>
-
-  <!-- KaTeX Math Rendering Engine -->
   <script src="/vendor/katex.min.js"></script>
-  <script>
-    if (typeof katex === 'undefined') {
-      var s = document.createElement('script');
-      s.src = 'https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.js';
-      document.head.appendChild(s);
-    }
-  </script>
-
-  <!-- Markdown Rendering Engine (Local Bundle with CDN Fallback) -->
   <script src="/vendor/marked.min.js"></script>
-  <script>
-    if (typeof marked === 'undefined') {
-      var s = document.createElement('script');
-      s.src = 'https://cdn.jsdelivr.net/npm/marked@15.0.7/marked.min.js';
-      document.head.appendChild(s);
-    }
-  </script>
-  <script src="/app.js"></script>
-  <script src="/workspace.js"></script>
-  <script src="/operator.js"></script>
+  <script src="/js/icons.js"></script>
+  <script src="/js/api.js"></script>
+  <script src="/js/voice.js"></script>
+  <script src="/js/shell.js"></script>
+  <script src="/js/dashboard.js"></script>
+  <script src="/js/chat.js"></script>
+  <script src="/js/tasks.js"></script>
+  <script src="/js/calendar.js"></script>
+  <script src="/js/automations.js"></script>
+  <script src="/js/desktop_browser.js"></script>
+  <script src="/js/files_models.js"></script>
+  <script src="/js/history_settings.js"></script>
+  <script src="/js/palette.js"></script>
 </body>
 </html>

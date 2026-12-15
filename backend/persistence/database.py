@@ -402,6 +402,31 @@ CREATE INDEX IF NOT EXISTS idx_notifications_unread ON notifications(dismissed, 
 """
 
 
+SCHEMA_SQL_V6 = """
+CREATE TABLE IF NOT EXISTS calendar_events (
+    event_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    start_iso TEXT NOT NULL,
+    end_iso TEXT NOT NULL DEFAULT '',
+    all_day INTEGER NOT NULL DEFAULT 0,
+    location TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT 'event',
+    reminder_minutes INTEGER NOT NULL DEFAULT 30,
+    source TEXT NOT NULL DEFAULT 'local',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_calendar_events_start ON calendar_events(start_iso);
+
+CREATE TABLE IF NOT EXISTS user_settings (
+    section TEXT PRIMARY KEY,
+    settings_json TEXT NOT NULL DEFAULT '{}',
+    updated_at REAL NOT NULL
+);
+"""
+
+
 class MarkDatabase:
     """Thread-safe SQLite database wrapper with automatic migrations."""
 
@@ -463,6 +488,13 @@ class MarkDatabase:
                 conn.execute(
                     "INSERT INTO schema_migrations (version, applied_at, description) VALUES (?, ?, ?)",
                     (5, time.time(), "Mark 2.0 persistent conversation, personal memory, task manager, operator engine, permissions, scheduler, and notifications"),
+                )
+            conn.executescript(SCHEMA_SQL_V6)
+            row6 = conn.execute("SELECT version FROM schema_migrations WHERE version = 6").fetchone()
+            if not row6:
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at, description) VALUES (?, ?, ?)",
+                    (6, time.time(), "Local calendar events and persistent user settings"),
                 )
 
     def get_schema_version(self) -> int:

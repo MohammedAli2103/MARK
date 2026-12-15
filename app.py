@@ -1073,6 +1073,15 @@ class MarkHandler(BaseHTTPRequestHandler):
         elif clean_path == "/operator.js":
             path = FRONTEND / "operator.js"
             content_type = "text/javascript; charset=utf-8"
+        elif clean_path.startswith("/js/"):
+            rel_p = clean_path[len("/js/"):].lstrip("/")
+            safe_p = (FRONTEND / "js" / rel_p).resolve()
+            if str(safe_p).startswith(str((FRONTEND / "js").resolve())) and safe_p.is_file():
+                path = safe_p
+                content_type = "text/javascript; charset=utf-8"
+            else:
+                self.respond(404, {"error": "Not found"})
+                return
         elif clean_path in ("/vendor/marked.min.js", "/marked.min.js"):
             path = FRONTEND / "vendor" / "marked.min.js"
             content_type = "text/javascript; charset=utf-8"
@@ -2008,6 +2017,56 @@ class MarkHandler(BaseHTTPRequestHandler):
 
             attached_docs, doc_warnings = process_attached_files(file_ids) if file_ids else ([], [])
             effective_message = inject_document_context(message, attached_docs) if attached_docs else message
+            model_choice = str(payload.get("model_choice", "auto") or "auto").strip().lower()
+
+            if model_choice in ("chatgpt", "gemini", "collaborate"):
+                from backend.collaboration.ai_collaborator import ai_collaborator
+                target_models = ["chatgpt", "gemini"] if model_choice == "collaborate" else [model_choice]
+                collab_res = ai_collaborator.collaborate(effective_message, models=target_models)
+                if model_choice == "collaborate":
+                    collab_reply = collab_res.get("comparison_markdown") or collab_res.get("summary") or "No model responded."
+                else:
+                    r_obj = collab_res.get("responses", {}).get(model_choice, {})
+                    if r_obj.get("success"):
+                        collab_reply = r_obj.get("text", "")
+                    else:
+                        collab_reply = f"**{model_choice.upper()} Unavailable:** {r_obj.get('error', 'Integration failed.')}"
+                commit_conversation_turn(message, collab_reply)
+                c_turn_id = get_next_turn_id()
+                c_resp_id = f"resp_{c_turn_id}_{int(time.time()*1000)}"
+                if stream_req:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    for chunk_obj in (
+                        {"token": collab_reply, "turn_id": c_turn_id, "response_id": c_resp_id},
+                        {
+                            "done": True,
+                            "reply": collab_reply,
+                            "model": model_choice,
+                            "turn_id": c_turn_id,
+                            "response_id": c_resp_id,
+                            "collaboration": collab_res,
+                            "delivery_status": "DELIVERED",
+                        },
+                    ):
+                        try:
+                            self.wfile.write(f"data: {json.dumps(chunk_obj)}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                        except Exception:
+                            pass
+                    return
+                self.respond(200, {
+                    "reply": collab_reply,
+                    "model": model_choice,
+                    "turn_id": c_turn_id,
+                    "response_id": c_resp_id,
+                    "collaboration": collab_res,
+                    "delivery_status": "DELIVERED",
+                })
+                return
 
             workspace_dir_raw = payload.get("workspace_dir")
             has_workspace_ctx = isinstance(workspace_dir_raw, str) and bool(workspace_dir_raw.strip())
@@ -2046,7 +2105,11 @@ class MarkHandler(BaseHTTPRequestHandler):
                             op_meta["status"] = "completed"
                         else:
                             op_res = operator_engine.execute_steps(
-                                message, op_dec.steps, intent=op_dec.intent, progress_callback=on_op_prog
+                                message,
+                                op_dec.steps,
+                                intent=op_dec.intent,
+                                progress_callback=on_op_prog,
+                                step_event_callback=send_op_sse,
                             )
                             op_reply = op_res.get("reply", "")
                             op_meta.update({k: v for k, v in op_res.items() if k != "reply"})

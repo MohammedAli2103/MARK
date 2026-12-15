@@ -429,27 +429,34 @@ class DesktopOperator:
         elements: List[Dict[str, Any]] = []
         if auto is not None:
             try:
-                ctrl = auto.GetForegroundControl()
-                if ctrl:
-                    fg_title = fg_title or ctrl.Name
-                    queue = [ctrl]
-                    seen = 0
-                    while queue and len(elements) < max_elements and seen < 200:
-                        cur = queue.pop(0)
-                        seen += 1
-                        name = (cur.Name or "").strip()
-                        ctype = cur.ControlTypeName
-                        if name and ctype in ("ButtonControl", "EditControl", "MenuItemControl", "TabItemControl", "TextControl", "HyperlinkControl"):
-                            rect = cur.BoundingRectangle
-                            elements.append({
-                                "type": ctype,
-                                "name": name[:120],
-                                "rect": [rect.left, rect.top, rect.right, rect.bottom] if rect else [],
-                            })
-                        try:
-                            queue.extend(cur.GetChildren()[:15])
-                        except Exception:
-                            pass
+                ctx_mgr = auto.UIAutomationInitializerInThread() if hasattr(auto, "UIAutomationInitializerInThread") else None
+                if ctx_mgr:
+                    ctx_mgr.__enter__()
+                try:
+                    ctrl = auto.GetForegroundControl()
+                    if ctrl:
+                        fg_title = fg_title or ctrl.Name
+                        queue = [ctrl]
+                        seen = 0
+                        while queue and len(elements) < max_elements and seen < 200:
+                            cur = queue.pop(0)
+                            seen += 1
+                            name = (cur.Name or "").strip()
+                            ctype = cur.ControlTypeName
+                            if name and ctype in ("ButtonControl", "EditControl", "MenuItemControl", "TabItemControl", "TextControl", "HyperlinkControl"):
+                                rect = cur.BoundingRectangle
+                                elements.append({
+                                    "type": ctype,
+                                    "name": name[:120],
+                                    "rect": [rect.left, rect.top, rect.right, rect.bottom] if rect else [],
+                                })
+                            try:
+                                queue.extend(cur.GetChildren()[:15])
+                            except Exception:
+                                pass
+                finally:
+                    if ctx_mgr:
+                        ctx_mgr.__exit__(None, None, None)
             except Exception as exc:
                 logger.debug("UIA inspect error: %s", exc)
 

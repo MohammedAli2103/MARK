@@ -61,6 +61,13 @@ def handle_operator_api(
         "/api/notifications",
         "/api/briefing",
         "/api/scheduler",
+        "/api/calendar",
+        "/api/desktop",
+        "/api/browser",
+        "/api/files",
+        "/api/models",
+        "/api/activity",
+        "/api/settings",
     )
     if not any(path == p.rstrip("/") or path.startswith(p) for p in prefixes):
         return False
@@ -74,6 +81,10 @@ def handle_operator_api(
         return True
 
     operator_engine.ensure_tools_registered()
+
+    from backend.api.ui_endpoints import handle_ui_endpoints
+    if handle_ui_endpoints(handler, path, method, query, _read_json_body):
+        return True
 
     # -------------------- HISTORY --------------------
     if path == "/api/history" and method == "GET":
@@ -167,6 +178,7 @@ def handle_operator_api(
                 status=body.get("status"),
                 progress=body.get("progress"),
                 completion_info=body.get("completion_info"),
+                reminders=body.get("reminders"),
                 dependencies=body.get("dependencies"),
                 related_tasks=body.get("related_tasks"),
             )

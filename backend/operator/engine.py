@@ -431,10 +431,38 @@ class OperatorEngine:
         start_index: int = 0,
         approved_step_index: Optional[int] = None,
         progress_callback: Optional[Callable[[str, str], None]] = None,
+        step_event_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
         self.ensure_tools_registered()
         rid = run_id or f"oprun_{uuid.uuid4().hex[:10]}"
+        t_run_start = time.perf_counter()
         self._save_run(rid, conversation_id, user_request, intent, "running", steps, start_index)
+
+        def _emit_step_state(overall_status: str, cur_idx: int) -> None:
+            if callable(step_event_callback):
+                try:
+                    step_event_callback({
+                        "type": "operator_execution",
+                        "run_id": rid,
+                        "status": overall_status,
+                        "current_step_index": cur_idx,
+                        "elapsed_sec": round(time.perf_counter() - t_run_start, 3),
+                        "steps": [
+                            {
+                                "step_index": s.step_index,
+                                "tool_name": s.tool_name,
+                                "description": s.description,
+                                "status": s.status,
+                                "verified": s.verified,
+                                "error": s.error,
+                            }
+                            for s in steps
+                        ],
+                    })
+                except Exception:
+                    pass
+
+        _emit_step_state("running", start_index)
 
         completed_steps = 0
         failed_steps = 0
@@ -468,6 +496,7 @@ class OperatorEngine:
                     pass
 
             step.status = "running"
+            _emit_step_state("running", idx)
             outcome: Optional[ToolExecutionOutcome] = None
             attempts = 0
             max_attempts = max(1, step.max_retries + 1)
@@ -507,6 +536,7 @@ class OperatorEngine:
 
             self._save_checkpoint(rid, step)
             self._save_run(rid, conversation_id, user_request, intent, "running", steps, idx + 1)
+            _emit_step_state("running", idx + 1)
 
         if waiting_approval:
             final_status = "waiting_approval"
@@ -517,12 +547,15 @@ class OperatorEngine:
         else:
             final_status = "completed"
 
+        elapsed_total = round(time.perf_counter() - t_run_start, 3)
+        _emit_step_state(final_status, len(steps))
         reply = self._format_execution_reply(final_status, summaries, steps)
         self._save_run(rid, conversation_id, user_request, intent, final_status, steps, len(steps), result_summary=reply)
         return {
             "run_id": rid,
             "status": final_status,
             "reply": reply,
+            "elapsed_sec": elapsed_total,
             "completed_steps": completed_steps,
             "failed_steps": failed_steps,
             "approval_id": approval_id,
