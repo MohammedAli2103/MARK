@@ -14,7 +14,7 @@ from datetime import datetime
 import logging
 from typing import Any, Dict, List
 
-from backend.operator.task_manager import personal_task_manager
+from backend.operator_core.task_manager import personal_task_manager
 
 logger = logging.getLogger("Mark.Notifications.Briefing")
 

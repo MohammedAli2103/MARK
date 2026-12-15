@@ -5,8 +5,8 @@ from pydantic import BaseModel, Field
 
 from backend.files.doc_generator import document_generator
 from backend.files.manager import file_manager
-from backend.operator.permissions import PermissionScope
-from backend.operator.tool_registry import ToolDefinition, operator_tool_registry
+from backend.operator_core.permissions import PermissionScope
+from backend.operator_core.tool_registry import ToolDefinition, operator_tool_registry
 
 
 class SearchFilesArgs(BaseModel):

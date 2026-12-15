@@ -10,10 +10,10 @@ from urllib.parse import parse_qs, urlparse
 
 from backend.memory.conversation_manager import conversation_manager
 from backend.memory.personal_memory import personal_memory
-from backend.operator.engine import operator_engine
-from backend.operator.permissions import permission_manager
-from backend.operator.task_manager import personal_task_manager
-from backend.operator.tool_registry import operator_tool_registry
+from backend.operator_core.engine import operator_engine
+from backend.operator_core.permissions import permission_manager
+from backend.operator_core.task_manager import personal_task_manager
+from backend.operator_core.tool_registry import operator_tool_registry
 
 logger = logging.getLogger("Mark.API.OperatorRouter")
 

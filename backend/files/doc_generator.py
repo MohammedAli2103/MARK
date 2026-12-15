@@ -36,7 +36,7 @@ try:
 except ImportError:
     openpyxl = None
 
-from backend.operator.task_manager import personal_task_manager
+from backend.operator_core.task_manager import personal_task_manager
 
 logger = logging.getLogger("Mark.Files.DocGenerator")
 

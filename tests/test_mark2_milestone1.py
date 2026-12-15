@@ -23,10 +23,10 @@ if str(PROJECT_ROOT) not in sys.path:
 from backend.persistence.database import MarkDatabase
 from backend.memory.personal_memory import PersonalMemoryManager
 from backend.memory.conversation_manager import ConversationHistoryManager
-from backend.operator.permissions import PermissionManager, PermissionPolicy, PermissionScope, sanitize_for_log
-from backend.operator.tool_registry import OperatorToolRegistry, ToolDefinition
-from backend.operator.task_manager import PersonalTaskManager, TaskPriority, TaskStatus
-from backend.operator.engine import OperatorEngine, OperatorStep
+from backend.operator_core.permissions import PermissionManager, PermissionPolicy, PermissionScope, sanitize_for_log
+from backend.operator_core.tool_registry import OperatorToolRegistry, ToolDefinition
+from backend.operator_core.task_manager import PersonalTaskManager, TaskPriority, TaskStatus
+from backend.operator_core.engine import OperatorEngine, OperatorStep
 
 
 class TestMark2Milestone1(unittest.TestCase):

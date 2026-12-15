@@ -40,10 +40,10 @@
 ### Milestone 1 — Core Operator, Persistent Memory, Permissions & Personal Task Manager (Modules A, B, G-core)
 - **Schema V5 (`backend/persistence/database.py`)**: Add tables for `conversation_turns`, `persistent_memories`, `personal_tasks`, `operator_runs`, `operator_step_checkpoints`, `operator_audit_log`, `permission_policies`, `operator_control_state`, `scheduled_jobs`, `notifications`.
 - **Persistent Memory (`backend/memory/conversation_manager.py`, `backend/memory/personal_memory.py`)**: Persist/restore conversation turns and extracted user facts/preferences in SQLite across restarts.
-- **Permissions & Control (`backend/operator/permissions.py`)**: Scope levels (`routine_autonomous`, `sensitive_confirm`, `blocked`), global pause, emergency stop, approval queue, audit trail.
-- **Controlled Tool Registry (`backend/operator/tool_registry.py`)**: Explicit Pydantic-validated tool schemas, permission checks, execution tracing.
-- **Personal Task Manager (`backend/operator/task_manager.py`)**: Full CRUD, natural-language task/deadline/priority extraction, dependency/related-task tracking, progress & completion updates, overdue/conflict/forgotten-task detection, study/work schedule recommendations.
-- **Operator Execution Engine (`backend/operator/engine.py`)**: Natural-language intent classification, multi-step decomposition, sequential checkpointed execution, retry & error recovery, honest verification, non-blocking background job support.
+- **Permissions & Control (`backend/operator_core/permissions.py`)**: Scope levels (`routine_autonomous`, `sensitive_confirm`, `blocked`), global pause, emergency stop, approval queue, audit trail.
+- **Controlled Tool Registry (`backend/operator_core/tool_registry.py`)**: Explicit Pydantic-validated tool schemas, permission checks, execution tracing.
+- **Personal Task Manager (`backend/operator_core/task_manager.py`)**: Full CRUD, natural-language task/deadline/priority extraction, dependency/related-task tracking, progress & completion updates, overdue/conflict/forgotten-task detection, study/work schedule recommendations.
+- **Operator Execution Engine (`backend/operator_core/engine.py`)**: Natural-language intent classification, multi-step decomposition, sequential checkpointed execution, retry & error recovery, honest verification, non-blocking background job support.
 - **Orchestrator & HTTP API (`backend/api/operator_router.py`, `backend/orchestrator/orchestrator.py`, `app.py`)**: Route conversational operator intents cleanly without breaking existing Chat, Voice, PDF, or Workspace flows.
 
 ### Milestone 2 — Windows Desktop Operator & File/Document Management (Modules C & F)

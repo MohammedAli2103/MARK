@@ -3,8 +3,8 @@
 from pydantic import BaseModel, Field
 
 from backend.integrations.google_workspace import google_workspace_client
-from backend.operator.permissions import PermissionScope
-from backend.operator.tool_registry import ToolDefinition, operator_tool_registry
+from backend.operator_core.permissions import PermissionScope
+from backend.operator_core.tool_registry import ToolDefinition, operator_tool_registry
 
 
 class EmptyAuthArgs(BaseModel):

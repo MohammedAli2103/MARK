@@ -23,8 +23,8 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from backend.api.operator_router import handle_operator_api
 from backend.desktop.operator import desktop_operator
-from backend.operator.engine import operator_engine
-from backend.operator.task_manager import personal_task_manager
+from backend.operator_core.engine import operator_engine
+from backend.operator_core.task_manager import personal_task_manager
 
 FRONTEND = PROJECT_ROOT / "frontend"
 

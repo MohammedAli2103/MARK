@@ -30,8 +30,8 @@ except ImportError:
 from backend.desktop.operator import desktop_operator
 from backend.notifications.briefing import briefing_generator
 from backend.notifications.manager import notification_manager
-from backend.operator.permissions import permission_manager
-from backend.operator.task_manager import parse_deadline, personal_task_manager
+from backend.operator_core.permissions import permission_manager
+from backend.operator_core.task_manager import parse_deadline, personal_task_manager
 from backend.persistence.database import MarkDatabase, mark_db
 
 logger = logging.getLogger("Mark.Scheduler")
@@ -258,7 +258,7 @@ class PersistentBackgroundScheduler:
                 result = notification_manager.notify(f"Reminder: {job['name']}", msg, category="deadline", severity="high")
                 result["success"] = True
             elif jtype == "operator_instruction":
-                from backend.operator.engine import operator_engine
+                from backend.operator_core.engine import operator_engine
                 instr = str(payload.get("instruction") or job["name"])
                 dec = operator_engine.classify_and_plan(instr)
                 if dec.direct_reply:

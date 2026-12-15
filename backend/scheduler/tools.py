@@ -3,9 +3,9 @@
 from typing import Any, Dict, Optional
 from pydantic import BaseModel, Field
 
-from backend.operator.permissions import PermissionScope
-from backend.operator.task_manager import parse_deadline
-from backend.operator.tool_registry import ToolDefinition, operator_tool_registry
+from backend.operator_core.permissions import PermissionScope
+from backend.operator_core.task_manager import parse_deadline
+from backend.operator_core.tool_registry import ToolDefinition, operator_tool_registry
 from backend.scheduler.worker import background_scheduler
 
 

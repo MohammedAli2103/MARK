@@ -21,7 +21,7 @@ try:
 except ImportError:
     GoogleRequest = Credentials = InstalledAppFlow = build = None
 
-from backend.operator.task_manager import parse_deadline
+from backend.operator_core.task_manager import parse_deadline
 
 logger = logging.getLogger("Mark.Integrations.Google")
 

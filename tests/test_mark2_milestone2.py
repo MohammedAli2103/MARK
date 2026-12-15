@@ -18,9 +18,9 @@ if str(PROJECT_ROOT) not in sys.path:
 from backend.desktop.operator import desktop_operator
 from backend.files.manager import file_manager
 from backend.files.doc_generator import DocumentGenerator
-from backend.operator.engine import OperatorEngine
-from backend.operator.permissions import PermissionManager
-from backend.operator.tool_registry import OperatorToolRegistry
+from backend.operator_core.engine import OperatorEngine
+from backend.operator_core.permissions import PermissionManager
+from backend.operator_core.tool_registry import OperatorToolRegistry
 from backend.persistence.database import MarkDatabase
 
 

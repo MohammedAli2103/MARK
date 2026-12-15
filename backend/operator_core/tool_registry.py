@@ -13,7 +13,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Type
 from pydantic import BaseModel, ValidationError
 
-from backend.operator.permissions import PermissionManager, permission_manager
+from backend.operator_core.permissions import PermissionManager, permission_manager
 
 logger = logging.getLogger("Mark.Operator.ToolRegistry")
 

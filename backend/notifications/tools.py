@@ -4,8 +4,8 @@ from pydantic import BaseModel, Field
 
 from backend.notifications.briefing import briefing_generator
 from backend.notifications.manager import notification_manager
-from backend.operator.permissions import PermissionScope
-from backend.operator.tool_registry import ToolDefinition, operator_tool_registry
+from backend.operator_core.permissions import PermissionScope
+from backend.operator_core.tool_registry import ToolDefinition, operator_tool_registry
 
 
 class NotifyArgs(BaseModel):

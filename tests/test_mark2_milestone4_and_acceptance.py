@@ -23,10 +23,10 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from backend.persistence.database import MarkDatabase
-from backend.operator.permissions import PermissionManager
-from backend.operator.tool_registry import OperatorToolRegistry
-from backend.operator.task_manager import PersonalTaskManager
-from backend.operator.engine import OperatorEngine
+from backend.operator_core.permissions import PermissionManager
+from backend.operator_core.tool_registry import OperatorToolRegistry
+from backend.operator_core.task_manager import PersonalTaskManager
+from backend.operator_core.engine import OperatorEngine
 from backend.scheduler.worker import PersistentBackgroundScheduler
 from backend.notifications.manager import NotificationManager
 from backend.notifications.briefing import BriefingGenerator

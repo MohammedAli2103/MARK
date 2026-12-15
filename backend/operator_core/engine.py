@@ -16,10 +16,10 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import uuid
 
 from backend.memory.personal_memory import personal_memory
-from backend.operator.builtin_tools import register_core_operator_tools
-from backend.operator.permissions import PermissionManager, permission_manager
-from backend.operator.task_manager import parse_deadline, personal_task_manager
-from backend.operator.tool_registry import OperatorToolRegistry, ToolExecutionOutcome, operator_tool_registry
+from backend.operator_core.builtin_tools import register_core_operator_tools
+from backend.operator_core.permissions import PermissionManager, permission_manager
+from backend.operator_core.task_manager import parse_deadline, personal_task_manager
+from backend.operator_core.tool_registry import OperatorToolRegistry, ToolExecutionOutcome, operator_tool_registry
 from backend.persistence.database import MarkDatabase, mark_db
 
 logger = logging.getLogger("Mark.Operator.Engine")

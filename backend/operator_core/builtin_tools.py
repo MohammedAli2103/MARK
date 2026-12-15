@@ -6,9 +6,9 @@ from typing import List, Optional
 from pydantic import BaseModel, Field
 
 from backend.memory.personal_memory import personal_memory
-from backend.operator.permissions import PermissionScope
-from backend.operator.task_manager import personal_task_manager
-from backend.operator.tool_registry import ToolDefinition, operator_tool_registry
+from backend.operator_core.permissions import PermissionScope
+from backend.operator_core.task_manager import personal_task_manager
+from backend.operator_core.tool_registry import ToolDefinition, operator_tool_registry
 
 
 class CreateTaskArgs(BaseModel):

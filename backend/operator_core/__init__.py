@@ -3,19 +3,19 @@ Mark 2.0 Core Operator Package:
 Permissions, Controlled Tool Registry, Personal Task Manager, and Automated Task Finisher.
 """
 
-from backend.operator.permissions import (
+from backend.operator_core.permissions import (
     PermissionManager,
     PermissionPolicy,
     PermissionScope,
     permission_manager,
 )
-from backend.operator.tool_registry import (
+from backend.operator_core.tool_registry import (
     OperatorToolRegistry,
     ToolDefinition,
     ToolExecutionOutcome,
     operator_tool_registry,
 )
-from backend.operator.task_manager import (
+from backend.operator_core.task_manager import (
     PersonalTask,
     PersonalTaskManager,
     TaskPriority,
@@ -23,7 +23,7 @@ from backend.operator.task_manager import (
     parse_deadline,
     personal_task_manager,
 )
-from backend.operator.engine import (
+from backend.operator_core.engine import (
     OperatorEngine,
     OperatorIntentDecision,
     OperatorStep,

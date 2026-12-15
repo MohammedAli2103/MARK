@@ -124,7 +124,7 @@ from backend.stability import (
 from backend.stability.runtime_manager import build_user_facing_error
 from backend.workspace import handle_workspace_api
 from backend.api.operator_router import handle_operator_api
-from backend.operator.engine import operator_engine
+from backend.operator_core.engine import operator_engine
 import re
 
 def _is_request_authorized(handler: BaseHTTPRequestHandler) -> bool:

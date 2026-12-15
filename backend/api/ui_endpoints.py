@@ -22,9 +22,9 @@ import uuid
 from backend.desktop.operator import KNOWN_FOLDERS, SCREENSHOT_DIR, desktop_operator
 from backend.files.doc_generator import DEFAULT_REPORTS_DIR, document_generator
 from backend.files.manager import file_manager
-from backend.operator.engine import operator_engine
-from backend.operator.permissions import permission_manager
-from backend.operator.task_manager import personal_task_manager
+from backend.operator_core.engine import operator_engine
+from backend.operator_core.permissions import permission_manager
+from backend.operator_core.task_manager import personal_task_manager
 from backend.persistence.database import mark_db
 
 logger = logging.getLogger("Mark.API.UIEndpoints")
@@ -209,7 +209,7 @@ def handle_ui_endpoints(handler: Any, path: str, method: str, query: Dict[str, L
         if not run:
             handler.respond(404, {"error": "Run not found"})
             return True
-        from backend.operator.engine import OperatorStep
+        from backend.operator_core.engine import OperatorStep
         steps = [OperatorStep(step_index=s["step_index"], tool_name=s["tool_name"], args=s.get("args", {}), description=s.get("description", "")) for s in run.get("steps", [])]
         res = operator_engine.execute_steps(run["user_request"], steps, intent=run["intent"])
         handler.respond(200, res)

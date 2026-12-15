@@ -4,8 +4,8 @@ from typing import List, Optional
 from pydantic import BaseModel, Field
 
 from backend.collaboration.ai_collaborator import ai_collaborator
-from backend.operator.permissions import PermissionScope
-from backend.operator.tool_registry import ToolDefinition, operator_tool_registry
+from backend.operator_core.permissions import PermissionScope
+from backend.operator_core.tool_registry import ToolDefinition, operator_tool_registry
 
 
 class CollaborateArgs(BaseModel):
