@@ -94,9 +94,37 @@ Run the comprehensive research, verification, and regression test suites:
 # System End-to-End Suite
 .\.venv\Scripts\python.exe tests/test_system_e2e.py
 
-# Code Execution & Firmware Verification Suite
+- **Code Execution & Firmware Verification Suite**
+```powershell
 .\.venv\Scripts\python.exe test_code_execution_engine.py
 ```
+
+## 🖥️ Mark 2.0 — Autonomous Personal AI Operator
+
+Mark 2.0 expands the assistant into a full personal AI operating environment with an 11-screen dark web interface (`http://127.0.0.1:8765`), persistent SQLite state (`data/mark_state.db`), and controlled tool execution:
+
+### Core Screens & Features
+- **Dashboard** — Live greeting & clock, real task/deadline/automation stats, Today's Priorities, Daily Briefing, Quick Actions, and recent verified activity.
+- **AI Chat** — Streaming responses, Whisper voice input, Kokoro TTS speech output, file attachments, markdown/code highlighting, model selector (Local Ollama / Gemini / ChatGPT / Collaborate), and a live step-by-step Execution panel.
+- **My Tasks** — Persistent personal task & responsibility manager (`All`, `Today`, `Upcoming`, `Overdue`, `Completed`), List & Deadline Calendar views, dependencies, reminders, and natural-language sync with AI Chat.
+- **Calendar** — Month, Week, and Day views combining local events, task deadlines, and optional Google Calendar OAuth2 sync.
+- **Automations** — Running workflows, scheduled background jobs (APScheduler + SQLite restart recovery), Pause / Resume / Emergency Stop / Retry controls.
+- **Desktop Control** — Interactive Windows session check, active window & UI Automation inspection, app shortcuts, window focus, and live screenshot capture.
+- **Browser Operator** — Playwright-controlled Chrome/Edge sessions, tab management, navigation, extraction, downloads, and execution logs.
+- **Files & Documents** — Search, preview (PDF/DOCX/XLSX/Text), download, Downloads folder organization, SHA-256 duplicate scanning, and PDF/DOCX/Excel report generation.
+- **AI Models** — Live Ollama model management plus verified status & connectivity checks for ChatGPT (`OPENAI_API_KEY`), Gemini (`GEMINI_API_KEY`), and Groq (`GROQ_API_KEY`).
+- **Activity History & Settings** — Filterable audit timeline, persistent memory editor, per-scope automation permissions, and `Ctrl+K` Global Command Palette.
+
+### Mark 2.0 Test Suites
+```powershell
+.\.venv\Scripts\python.exe -m unittest tests\test_mark2_milestone1.py tests\test_mark2_milestone2.py tests\test_mark2_milestone3.py tests\test_mark2_milestone4_and_acceptance.py tests\test_mark2_http_api.py tests\test_mark2_ui_playwright.py tests\test_mark2_memory_management.py -v
+```
+
+### Memory & VRAM Conservation Controls
+Mark includes adaptive RAM/VRAM management tailored for 16 GB RAM / 6 GB VRAM systems:
+- **Warning vs Critical Memory Guard**: Warning (`< 1024 MB` free or `>= 90%` RAM) enables lightweight mode (`num_ctx` scaled down to `2048`–`4096`, bounded `keep_alive`); Critical (`< 350 MB` free or `>= 98%` RAM) triggers automatic GC + idle model unloading and keeps lightweight operator/diagnostics commands available.
+- **Diagnostics & Cleanup APIs**: `GET /api/system/memory` reports RAM, GPU VRAM, Ollama RSS, active model status, Mark backend RSS, and thresholds; `POST /api/system/memory/free` and Settings / AI Models buttons free idle models immediately.
+- **Startup Environment Flags**: `MARK_OLLAMA_KEEP_ALIVE=3m`, `MARK_PREWARM_WHISPER=0` (lazy-loads STT on first voice use), `MARK_WAKE_DEVICE=cpu` (preserves GPU VRAM for Ollama).
 
 ## 📁 Project Structure
 

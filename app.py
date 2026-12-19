@@ -78,6 +78,8 @@ from backend.model_router import (
 )
 from backend.model_router.lifecycle import model_lifecycle_manager
 from backend.providers.llm_clients import ollama_client
+from backend.specialized.weather import is_weather_query, fetch_weather_open_meteo
+from backend.voice.whisper_manager import whisper_lifecycle_manager
 from backend.memory import (
     conversation_manager,
     project_memory,
@@ -123,6 +125,8 @@ from backend.stability import (
 )
 from backend.stability.runtime_manager import build_user_facing_error
 from backend.workspace import handle_workspace_api
+from backend.api.operator_router import handle_operator_api
+from backend.operator_core.engine import operator_engine
 import re
 
 def _is_request_authorized(handler: BaseHTTPRequestHandler) -> bool:
@@ -177,7 +181,7 @@ WHISPER_DEVICE, WHISPER_COMPUTE_TYPE = _detect_whisper_device()
 _whisper_model = None
 _whisper_lock = threading.Lock()
 
-_conversation_history = []
+_conversation_history = list(conversation_manager.get_raw_history())[-60:]
 _conversation_lock = threading.Lock()
 _llm_cancel_event = threading.Event()
 
@@ -319,35 +323,50 @@ SYSTEM_PROMPT = (
 
 
 
+def _load_whisper_instance(model_name: str, device: str, compute_type: str):
+    global WHISPER_DEVICE, WHISPER_COMPUTE_TYPE
+    print(f"[Mark] Loading Whisper {model_name} ({device}, {compute_type})...")
+    try:
+        return WhisperModel(model_name, device=device, compute_type=compute_type)
+    except Exception as exc:
+        if device != "cpu":
+            print(f"[Mark] Whisper CUDA initialization failed ({exc}); falling back to CPU...")
+            WHISPER_DEVICE = "cpu"
+            WHISPER_COMPUTE_TYPE = "int8"
+            whisper_lifecycle_manager.device = "cpu"
+            whisper_lifecycle_manager.compute_type = "int8"
+            return WhisperModel(model_name, device="cpu", compute_type="int8")
+        raise
+
+
+def _sync_whisper_global(model_obj):
+    global _whisper_model
+    _whisper_model = model_obj
+
+
+whisper_lifecycle_manager.configure(
+    model_name=WHISPER_MODEL_NAME,
+    device=WHISPER_DEVICE,
+    compute_type=WHISPER_COMPUTE_TYPE,
+    loader_fn=_load_whisper_instance,
+    sync_callback=_sync_whisper_global,
+)
+
+
 def get_whisper_model():
-    global _whisper_model, WHISPER_DEVICE, WHISPER_COMPUTE_TYPE
-    if _whisper_model is None:
-        with _whisper_lock:
-            if _whisper_model is None:
-                print(f"[Mark] Loading Whisper {WHISPER_MODEL_NAME} ({WHISPER_DEVICE}, {WHISPER_COMPUTE_TYPE})...")
-                try:
-                    _whisper_model = WhisperModel(
-                        WHISPER_MODEL_NAME,
-                        device=WHISPER_DEVICE,
-                        compute_type=WHISPER_COMPUTE_TYPE,
-                    )
-                except Exception as exc:
-                    if WHISPER_DEVICE != "cpu":
-                        print(f"[Mark] Whisper CUDA initialization failed ({exc}); falling back to CPU...")
-                        WHISPER_DEVICE = "cpu"
-                        WHISPER_COMPUTE_TYPE = "int8"
-                        _whisper_model = WhisperModel(
-                            WHISPER_MODEL_NAME,
-                            device="cpu",
-                            compute_type="int8",
-                        )
-                    else:
-                        raise
-    return _whisper_model
+    global _whisper_model
+    model = whisper_lifecycle_manager.get_model()
+    _whisper_model = model
+    return model
+
+
+def unload_whisper_model(reason: str = "manual") -> bool:
+    """Safely releases main Whisper STT model unless active transcription holds it."""
+    res = whisper_lifecycle_manager.unload(reason=reason)
+    return bool(res.get("unloaded", False))
 
 
 def internal_transcribe(audio_input, beam_size=1):
-    model = get_whisper_model()
     try:
         if isinstance(audio_input, np.ndarray):
             if audio_input.dtype != np.float32:
@@ -358,25 +377,26 @@ def internal_transcribe(audio_input, beam_size=1):
                 if max_val > 1e-4:
                     audio_input = audio_input * (0.90 / max_val)
 
-        segments, info = model.transcribe(
-            audio_input,
-            language="en",
-            beam_size=beam_size,
-            vad_filter=True,
-            initial_prompt="Mark is an intelligent personal AI assistant. Interactive English voice commands.",
-            condition_on_previous_text=False,
-        )
-        valid_pieces = []
-        for segment in segments:
-            # Confidence filtering (Bug 1 & 3)
-            no_speech = getattr(segment, "no_speech_prob", 0.0)
-            avg_logp = getattr(segment, "avg_logprob", 0.0)
-            if no_speech > 0.65 or avg_logp < -1.15:
-                continue
-            txt = segment.text.strip()
-            if txt.lower() in SILENCE_HALLUCINATIONS:
-                continue
-            valid_pieces.append(txt)
+        with whisper_lifecycle_manager.use_model() as model:
+            segments, info = model.transcribe(
+                audio_input,
+                language="en",
+                beam_size=beam_size,
+                vad_filter=True,
+                initial_prompt="Mark is an intelligent personal AI assistant. Interactive English voice commands.",
+                condition_on_previous_text=False,
+            )
+            valid_pieces = []
+            for segment in segments:
+                # Confidence filtering (Bug 1 & 3)
+                no_speech = getattr(segment, "no_speech_prob", 0.0)
+                avg_logp = getattr(segment, "avg_logprob", 0.0)
+                if no_speech > 0.65 or avg_logp < -1.15:
+                    continue
+                txt = segment.text.strip()
+                if txt.lower() in SILENCE_HALLUCINATIONS:
+                    continue
+                valid_pieces.append(txt)
 
         transcript = " ".join(valid_pieces).strip()
         if is_acoustic_echo(transcript):
@@ -390,13 +410,14 @@ def internal_transcribe(audio_input, beam_size=1):
 
 
 def commit_conversation_turn(user_msg: str, assistant_reply: str):
-    global _conversation_history
     if not user_msg or not assistant_reply:
         return
     remember_assistant_output(assistant_reply)
     with _conversation_lock:
         _conversation_history.append({"role": "user", "content": user_msg})
         _conversation_history.append({"role": "assistant", "content": assistant_reply})
+        if len(_conversation_history) > 60:
+            del _conversation_history[:-60]
     conversation_manager.append_turn("user", user_msg)
     conversation_manager.append_turn("assistant", assistant_reply)
 
@@ -419,7 +440,7 @@ def internal_chat(
 
     with _conversation_lock:
         if history:
-            _conversation_history = list(history)
+            _conversation_history[:] = list(history)[-60:]
             conversation_manager.set_history_from_list(history)
         current_history = list(_conversation_history)
 
@@ -430,36 +451,40 @@ def internal_chat(
     lifecycle.transition_to(LifecycleStage.CONTEXT_ASSEMBLED, note="Context and history assembled.")
 
     # Route request via intelligent model router (is_voice ONLY True for real voice, NEVER for web chat streaming)
+    mem_state = resource_monitor.assess_memory()
+    is_lightweight_mem = bool(mem_state.get("lightweight_mode", False))
     route_dec = model_router.route(message, is_voice=is_voice, stream=should_stream)
     effective_model = route_dec.model
     effective_options = dict(route_dec.options)
 
-    # MROCE: Task-aware dynamic output budgeting
+    # MROCE: Task-aware dynamic output budgeting (respects RAM/VRAM constraints)
     task_cat = output_budgeter.map_task_type(getattr(route_dec, "task_type", "general_chat"), is_voice=is_voice)
     token_budget = output_budgeter.calculate_budget(
         task_category=task_cat,
         performance_mode=model_router.current_mode,
         vram_constrained=not model_router._check_experimental_vram_safety(),
+        lightweight_mode=is_lightweight_mem,
     )
     effective_options["num_predict"] = num_predict_override if num_predict_override is not None else token_budget.num_predict
     effective_options["num_ctx"] = token_budget.num_ctx
-    effective_think = route_dec.think if think_override is None else bool(think_override)
+    effective_think = False if is_lightweight_mem else (route_dec.think if think_override is None else bool(think_override))
 
     # Build prompt messages with task prefix conditioning
     sys_content = SYSTEM_PROMPT
     if route_dec.system_prompt_prefix:
         sys_content = f"{route_dec.system_prompt_prefix}\n\n{SYSTEM_PROMPT}"
 
-    # Inject learned quality guidelines from MSIE memory if available
-    try:
-        quality_guidelines = msie_orchestrator.get_prompt_injection_guidelines(message, getattr(route_dec, "task_type", None))
-        if quality_guidelines:
-            sys_content = f"{sys_content}\n{quality_guidelines}"
-    except Exception as _msie_err:
-        pass
+    # Inject learned quality guidelines from MSIE memory if available (skip when under memory pressure)
+    if not is_lightweight_mem:
+        try:
+            quality_guidelines = msie_orchestrator.get_prompt_injection_guidelines(message, getattr(route_dec, "task_type", None))
+            if quality_guidelines:
+                sys_content = f"{sys_content}\n{quality_guidelines}"
+        except Exception as _msie_err:
+            pass
 
     # Build token-aware context messages with project memory and dynamic budgeting
-    project_ctx = project_memory.format_project_context(max_tokens=1500)
+    project_ctx = project_memory.format_project_context(max_tokens=400 if is_lightweight_mem else 1200)
     messages, budget_meta = conversation_manager.build_context_messages(
         system_prompt=sys_content,
         current_user_message=message,
@@ -874,11 +899,28 @@ def extract_requested_count(prompt: str, default: int = 4) -> int:
 
 def voice_chat_handler(message: str, stream_callback=None) -> str:
     """
-    Routes voice command requests through the deterministic PDF detector.
-    If a PDF request is detected, generates the document, sets voice_service.last_artifact,
-    coordinates with generation_state, and returns a short confirmation spoken response
-    rather than reading content aloud.
+    Routes voice command requests through Mark 2.0 Operator Engine and PDF detector.
     """
+    try:
+        op_dec = operator_engine.classify_and_plan(message)
+        if op_dec.is_operator_intent:
+            if op_dec.clarification_needed:
+                reply = op_dec.clarification_question
+            elif op_dec.direct_reply:
+                reply = op_dec.direct_reply
+            elif op_dec.steps:
+                res = operator_engine.execute_steps(message, op_dec.steps, intent=op_dec.intent)
+                reply = res.get("reply", "Done.")
+            else:
+                reply = ""
+            if reply:
+                commit_conversation_turn(message, reply)
+                if stream_callback:
+                    stream_callback(reply)
+                return reply
+    except Exception as op_exc:
+        print(f"[Mark] Voice operator notice: {op_exc}")
+
     pdf_intent, intent_params = detect_pdf_intent(message)
     if pdf_intent in (CREATE_NEW_DOCUMENT, REVISE_EXISTING_DOCUMENT):
         if generation_state.is_generating:
@@ -930,19 +972,37 @@ def voice_chat_handler(message: str, stream_callback=None) -> str:
                 stream_callback(err_msg)
             return err_msg
 
-    # Check web search intent for voice inquiries
+    # Automatic live Open-Meteo weather retrieval for voice inquiries
     effective_message = message
     web_results = []
-    is_search, search_query = detect_web_search_intent(message)
-    if is_search and search_query:
-        try:
-            s_count = extract_requested_count(message, default=4)
-            s_type = "news" if any(w in message.lower() for w in ["news", "headlines", "stories"]) else "auto"
-            web_results = execute_web_pipeline_sync(search_query, max_results=s_count, search_type=s_type)
-            if web_results:
-                effective_message = inject_web_context(message, web_results, query=search_query)
-        except Exception as s_err:
-            print(f"[Mark] Voice web search failed: {s_err}")
+    if is_weather_query(message):
+        w_res = fetch_weather_open_meteo(message)
+        if not w_res:
+            err_msg = (
+                "I could not retrieve live weather data from Open-Meteo right now. "
+                "Please verify your internet connection or specify the city and try again."
+            )
+            commit_conversation_turn(message, err_msg)
+            if stream_callback:
+                stream_callback(err_msg)
+            return err_msg
+        web_results = [w_res]
+        effective_message = (
+            f"User Question: {message}\n\n"
+            f"Verified Open-Meteo Meteorological Report:\n{w_res.get('content', '')}\n\n"
+            f"Instruction: Clearly distinguish current observed conditions from forecast projections."
+        )
+    else:
+        is_search, search_query = detect_web_search_intent(message)
+        if is_search and search_query:
+            try:
+                s_count = extract_requested_count(message, default=4)
+                s_type = "news" if any(w in message.lower() for w in ["news", "headlines", "stories"]) else "auto"
+                web_results = execute_web_pipeline_sync(search_query, max_results=s_count, search_type=s_type)
+                if web_results:
+                    effective_message = inject_web_context(message, web_results, query=search_query)
+            except Exception as s_err:
+                print(f"[Mark] Voice web search failed: {s_err}")
 
     answer = internal_chat(effective_message, stream_callback=stream_callback, is_voice=True)
     enriched_answer, _ = verify_and_enrich_chat_response(answer, user_prompt=message)
@@ -988,6 +1048,9 @@ voice_service = VoiceService(
     lid_model_fn=get_whisper_model,
     auto_listen_after_response=False,
 )
+whisper_lifecycle_manager.configure(
+    session_active_fn=lambda: bool(getattr(voice_service, "session_active", False))
+)
 
 
 
@@ -1031,6 +1094,8 @@ class MarkHandler(BaseHTTPRequestHandler):
         from urllib.parse import parse_qs, urlparse
         if handle_workspace_api(self, "GET", _is_request_authorized):
             return
+        if handle_operator_api(self, "GET", _is_request_authorized):
+            return
         parsed_url = urlparse(self.path)
         clean_path = parsed_url.path
 
@@ -1049,6 +1114,18 @@ class MarkHandler(BaseHTTPRequestHandler):
         elif clean_path == "/workspace.js":
             path = FRONTEND / "workspace.js"
             content_type = "text/javascript; charset=utf-8"
+        elif clean_path == "/operator.js":
+            path = FRONTEND / "operator.js"
+            content_type = "text/javascript; charset=utf-8"
+        elif clean_path.startswith("/js/"):
+            rel_p = clean_path[len("/js/"):].lstrip("/")
+            safe_p = (FRONTEND / "js" / rel_p).resolve()
+            if str(safe_p).startswith(str((FRONTEND / "js").resolve())) and safe_p.is_file():
+                path = safe_p
+                content_type = "text/javascript; charset=utf-8"
+            else:
+                self.respond(404, {"error": "Not found"})
+                return
         elif clean_path in ("/vendor/marked.min.js", "/marked.min.js"):
             path = FRONTEND / "vendor" / "marked.min.js"
             content_type = "text/javascript; charset=utf-8"
@@ -1503,26 +1580,26 @@ class MarkHandler(BaseHTTPRequestHandler):
                 audio_path = audio_file.name
 
             try:
-                _model = get_whisper_model()
-                segments, info = _model.transcribe(
-                    audio_path,
-                    language="en",
-                    beam_size=1,
-                    vad_filter=True,
-                    initial_prompt="Mark is an intelligent personal AI assistant. Interactive English voice commands.",
-                    condition_on_previous_text=False,
-                )
+                with whisper_lifecycle_manager.use_model() as _model:
+                    segments, info = _model.transcribe(
+                        audio_path,
+                        language="en",
+                        beam_size=1,
+                        vad_filter=True,
+                        initial_prompt="Mark is an intelligent personal AI assistant. Interactive English voice commands.",
+                        condition_on_previous_text=False,
+                    )
 
-                valid_pieces = []
-                for segment in segments:
-                    no_speech = getattr(segment, "no_speech_prob", 0.0)
-                    avg_logp = getattr(segment, "avg_logprob", 0.0)
-                    if no_speech > 0.65 or avg_logp < -1.15:
-                        continue
-                    txt = segment.text.strip()
-                    if txt.lower() in SILENCE_HALLUCINATIONS:
-                        continue
-                    valid_pieces.append(txt)
+                    valid_pieces = []
+                    for segment in segments:
+                        no_speech = getattr(segment, "no_speech_prob", 0.0)
+                        avg_logp = getattr(segment, "avg_logprob", 0.0)
+                        if no_speech > 0.65 or avg_logp < -1.15:
+                            continue
+                        txt = segment.text.strip()
+                        if txt.lower() in SILENCE_HALLUCINATIONS:
+                            continue
+                        valid_pieces.append(txt)
 
                 transcript = " ".join(valid_pieces).strip()
 
@@ -1567,15 +1644,21 @@ class MarkHandler(BaseHTTPRequestHandler):
     def do_PUT(self):
         if handle_workspace_api(self, "PUT", _is_request_authorized):
             return
+        if handle_operator_api(self, "PUT", _is_request_authorized):
+            return
         self.respond(404, {"error": "Not found"})
 
     def do_DELETE(self):
         if handle_workspace_api(self, "DELETE", _is_request_authorized):
             return
+        if handle_operator_api(self, "DELETE", _is_request_authorized):
+            return
         self.respond(404, {"error": "Not found"})
 
     def do_POST(self):
         if handle_workspace_api(self, "POST", _is_request_authorized):
+            return
+        if handle_operator_api(self, "POST", _is_request_authorized):
             return
         if self.path == "/api/upload":
             if not _is_request_authorized(self):
@@ -1978,6 +2061,141 @@ class MarkHandler(BaseHTTPRequestHandler):
 
             attached_docs, doc_warnings = process_attached_files(file_ids) if file_ids else ([], [])
             effective_message = inject_document_context(message, attached_docs) if attached_docs else message
+            model_choice = str(payload.get("model_choice", "auto") or "auto").strip().lower()
+
+            if model_choice in ("chatgpt", "gemini", "collaborate"):
+                from backend.collaboration.ai_collaborator import ai_collaborator
+                target_models = ["chatgpt", "gemini"] if model_choice == "collaborate" else [model_choice]
+                collab_res = ai_collaborator.collaborate(effective_message, models=target_models)
+                if model_choice == "collaborate":
+                    collab_reply = collab_res.get("comparison_markdown") or collab_res.get("summary") or "No model responded."
+                else:
+                    r_obj = collab_res.get("responses", {}).get(model_choice, {})
+                    if r_obj.get("success"):
+                        collab_reply = r_obj.get("text", "")
+                    else:
+                        collab_reply = f"**{model_choice.upper()} Unavailable:** {r_obj.get('error', 'Integration failed.')}"
+                commit_conversation_turn(message, collab_reply)
+                c_turn_id = get_next_turn_id()
+                c_resp_id = f"resp_{c_turn_id}_{int(time.time()*1000)}"
+                if stream_req:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    for chunk_obj in (
+                        {"token": collab_reply, "turn_id": c_turn_id, "response_id": c_resp_id},
+                        {
+                            "done": True,
+                            "reply": collab_reply,
+                            "model": model_choice,
+                            "turn_id": c_turn_id,
+                            "response_id": c_resp_id,
+                            "collaboration": collab_res,
+                            "delivery_status": "DELIVERED",
+                        },
+                    ):
+                        try:
+                            self.wfile.write(f"data: {json.dumps(chunk_obj)}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                        except Exception:
+                            pass
+                    return
+                self.respond(200, {
+                    "reply": collab_reply,
+                    "model": model_choice,
+                    "turn_id": c_turn_id,
+                    "response_id": c_resp_id,
+                    "collaboration": collab_res,
+                    "delivery_status": "DELIVERED",
+                })
+                return
+
+            workspace_dir_raw = payload.get("workspace_dir")
+            has_workspace_ctx = isinstance(workspace_dir_raw, str) and bool(workspace_dir_raw.strip())
+            if not attached_docs and not has_workspace_ctx:
+                op_dec = operator_engine.classify_and_plan(message)
+                if op_dec.is_operator_intent:
+                    op_turn_id = get_next_turn_id()
+                    op_resp_id = f"resp_{op_turn_id}_{int(time.time()*1000)}"
+                    if stream_req:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                        self.send_header("Cache-Control", "no-cache")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+
+                        def send_op_sse(data_obj):
+                            if isinstance(data_obj, dict):
+                                data_obj.setdefault("turn_id", op_turn_id)
+                                data_obj.setdefault("response_id", op_resp_id)
+                            line = f"data: {json.dumps(data_obj)}\n\n".encode("utf-8")
+                            try:
+                                self.wfile.write(line)
+                                self.wfile.flush()
+                            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, ConnectionError):
+                                pass
+
+                        def on_op_prog(st, msg_txt):
+                            send_op_sse({"type": "task_progress", "stage": st, "message": msg_txt})
+
+                        op_meta = {"intent": op_dec.intent}
+                        if op_dec.clarification_needed:
+                            op_reply = op_dec.clarification_question
+                            op_meta["status"] = "clarification_needed"
+                        elif op_dec.direct_reply:
+                            op_reply = op_dec.direct_reply
+                            op_meta["status"] = "completed"
+                        else:
+                            op_res = operator_engine.execute_steps(
+                                message,
+                                op_dec.steps,
+                                intent=op_dec.intent,
+                                progress_callback=on_op_prog,
+                                step_event_callback=send_op_sse,
+                            )
+                            op_reply = op_res.get("reply", "")
+                            op_meta.update({k: v for k, v in op_res.items() if k != "reply"})
+
+                        commit_conversation_turn(message, op_reply)
+                        from backend.emotion import detect_emotion_style
+                        send_op_sse({"token": op_reply})
+                        send_op_sse({
+                            "done": True,
+                            "reply": op_reply,
+                            "model": MODEL,
+                            "verification": [],
+                            "emotion_style": detect_emotion_style(message, op_reply),
+                            "operator": op_meta,
+                            "delivery_status": "DELIVERED",
+                        })
+                        return
+                    else:
+                        op_meta = {"intent": op_dec.intent}
+                        if op_dec.clarification_needed:
+                            op_reply = op_dec.clarification_question
+                            op_meta["status"] = "clarification_needed"
+                        elif op_dec.direct_reply:
+                            op_reply = op_dec.direct_reply
+                            op_meta["status"] = "completed"
+                        else:
+                            op_res = operator_engine.execute_steps(message, op_dec.steps, intent=op_dec.intent)
+                            op_reply = op_res.get("reply", "")
+                            op_meta.update({k: v for k, v in op_res.items() if k != "reply"})
+                        commit_conversation_turn(message, op_reply)
+                        from backend.emotion import detect_emotion_style
+                        self.respond(200, {
+                            "reply": op_reply,
+                            "model": MODEL,
+                            "verification": [],
+                            "emotion_style": detect_emotion_style(message, op_reply),
+                            "turn_id": op_turn_id,
+                            "response_id": op_resp_id,
+                            "operator": op_meta,
+                            "delivery_status": "DELIVERED",
+                        })
+                        return
 
             # Deterministic PDF intent detection (create or revise)
             pdf_intent, intent_params = detect_pdf_intent(message)
@@ -2179,7 +2397,7 @@ class MarkHandler(BaseHTTPRequestHandler):
                 # Agentic Orchestrator path for Research / Planning / Multi-Step Execution
                 if orch_decision is not None and orch_decision.route != WorkflowRoute.DIRECT_RESPONSE:
                     task_rec = runtime_task_tracker.start_task(orch_decision.task_class.value, task_id=response_id)
-                    cap_ok, cap_reason = resource_monitor.check_capacity()
+                    cap_ok, cap_reason = resource_monitor.check_capacity(auto_reclaim=True)
                     if not cap_ok:
                         runtime_task_tracker.fail_task(task_rec.task_id, "RESOURCE_EXHAUSTION", cap_reason)
                         err_msg = build_user_facing_error("RESOURCE_EXHAUSTION", cap_reason)
@@ -2273,10 +2491,26 @@ class MarkHandler(BaseHTTPRequestHandler):
                     route="direct_response",
                 )
                 is_search, search_query = (False, None)
-                if attached_docs or always_search:
+                web_results = []
+                if is_weather_query(message):
+                    w_res = fetch_weather_open_meteo(message)
+                    if not w_res:
+                        err_msg = (
+                            "I could not retrieve live weather data from Open-Meteo right now. "
+                            "Please check network connectivity or specify the city name cleanly."
+                        )
+                        commit_conversation_turn(message, err_msg)
+                        send_sse({'type': 'error', 'done': True, 'reply': err_msg, 'error': err_msg, 'model': MODEL})
+                        return
+                    web_results = [w_res]
+                    effective_message = (
+                        f"User Question: {message}\n\n"
+                        f"Verified Open-Meteo Meteorological Report:\n{w_res.get('content', '')}\n\n"
+                        f"Instruction: Clearly distinguish Current Observed Conditions from Forecast Projections."
+                    )
+                elif attached_docs or always_search:
                     is_search, search_query = detect_web_search_intent(message, always_search=always_search)
 
-                web_results = []
                 if is_search and search_query:
                     trace.t_search_start = time.perf_counter()
                     send_sse({
@@ -2340,6 +2574,19 @@ class MarkHandler(BaseHTTPRequestHandler):
                     direct_num_predict = 3072
 
                 trace.t_execution_start = time.perf_counter()
+                mem_snap = resource_monitor.assess_memory()
+                if mem_snap.get("level") == "critical" and not mem_snap.get("can_run_lightweight", True):
+                    reclaim_out = resource_monitor.reclaim_memory(aggressive=True, unload_ollama=True)
+                    mem_snap = reclaim_out["after"]
+                    if not mem_snap.get("can_run_lightweight", True):
+                        runtime_task_tracker.fail_task(response_id, "RESOURCE_EXHAUSTION", mem_snap["reason"])
+                        err_msg = (
+                            f"System RAM is critically low ({mem_snap['reason']}). "
+                            "Full LLM inference is paused to keep Windows and Mark stable. "
+                            "Lightweight commands (task updates, file checks, memory status, Free RAM) remain available."
+                        )
+                        send_sse({'type': 'error', 'done': True, 'reply': err_msg, 'error': err_msg, 'model': MODEL})
+                        return
                 try:
                     raw_answer = internal_chat(
                         effective_message,
@@ -2470,7 +2717,7 @@ class MarkHandler(BaseHTTPRequestHandler):
             # Non-streaming chat endpoint
             if orch_decision is not None and orch_decision.route != WorkflowRoute.DIRECT_RESPONSE:
                 task_rec = runtime_task_tracker.start_task(orch_decision.task_class.value, task_id=response_id)
-                cap_ok, cap_reason = resource_monitor.check_capacity()
+                cap_ok, cap_reason = resource_monitor.check_capacity(auto_reclaim=True)
                 if not cap_ok:
                     runtime_task_tracker.fail_task(task_rec.task_id, "RESOURCE_EXHAUSTION", cap_reason)
                     self.respond(503, {"error": build_user_facing_error("RESOURCE_EXHAUSTION", cap_reason), "task_id": task_rec.task_id})
@@ -2519,10 +2766,25 @@ class MarkHandler(BaseHTTPRequestHandler):
                 return
 
             is_search, search_query = (False, None)
-            if attached_docs or always_search:
-                is_search, search_query = detect_web_search_intent(message, always_search=always_search)
-
             web_results = []
+            if is_weather_query(message):
+                w_res = fetch_weather_open_meteo(message)
+                if not w_res:
+                    err_msg = (
+                        "I could not retrieve live weather data from Open-Meteo right now. "
+                        "Please verify internet access or specify a city name and try again."
+                    )
+                    commit_conversation_turn(message, err_msg)
+                    self.respond(200, {"reply": err_msg, "model": MODEL, "weather_error": True})
+                    return
+                web_results = [w_res]
+                effective_message = (
+                    f"User Question: {message}\n\n"
+                    f"Verified Open-Meteo Meteorological Report:\n{w_res.get('content', '')}\n\n"
+                    f"Instruction: Clearly distinguish Current Observed Conditions from Forecast Projections."
+                )
+            elif attached_docs or always_search:
+                is_search, search_query = detect_web_search_intent(message, always_search=always_search)
             if is_search and search_query:
                 t_search_start = time.time()
                 try:
@@ -2629,11 +2891,58 @@ class MarkHandler(BaseHTTPRequestHandler):
         print(f"[Mark] {args[0]}")
 
 
+def _register_runtime_memory_hooks():
+    """Registers runtime inspectors and cleanup hooks so memory diagnostics & reclaim stay accurate."""
+    def _inspect_components():
+        with _conversation_lock:
+            conv_len = len(_conversation_history)
+        w_stat = whisper_lifecycle_manager.get_status()
+        return {
+            "whisper_stt_loaded": w_stat["loaded"],
+            "whisper_stt_status": w_stat["status"],
+            "whisper_idle_timeout_sec": w_stat["idle_timeout_sec"],
+            "whisper_idle_remaining_sec": w_stat["idle_remaining_sec"],
+            "whisper_active_transcriptions": w_stat["active_transcriptions"],
+            "whisper_unload_count": w_stat["unload_count"],
+            "whisper_last_unload_reason": w_stat["last_unload_reason"],
+            "wake_whisper_loaded": getattr(voice_service, "_wake_whisper_model", None) is not None,
+            "kokoro_tts_loaded": getattr(voice_service.tts_engine, "_kokoro", None) is not None,
+            "voice_listener_enabled": bool(getattr(voice_service, "enabled", False)),
+            "in_memory_history_items": conv_len,
+        }
+
+    def _cleanup_components(aggressive: bool):
+        trimmed = False
+        with _conversation_lock:
+            if len(_conversation_history) > 30:
+                del _conversation_history[:-30]
+                trimmed = True
+        freed_whisper = False
+        if aggressive:
+            freed_whisper = unload_whisper_model(reason="memory_reclaim")
+        return {"history_trimmed": trimmed, "whisper_unloaded": freed_whisper}
+
+    resource_monitor.register_runtime_inspector(_inspect_components)
+    resource_monitor.register_cleanup_hook("app_runtime", _cleanup_components)
+
+
+_register_runtime_memory_hooks()
+
+
 def _prewarm_models():
     """
-    Concurrent pre-warming: actively holds Whisper, Qwen (LLM), and Kokoro (TTS)
-    in RTX 3050 VRAM with keep_alive: -1 to guarantee zero boot latency.
+    Memory-conscious pre-warming:
+    - Uses bounded keep_alive (default 3m instead of permanent -1) so Ollama releases RAM/VRAM when idle.
+    - Skips heavy pre-warming under low RAM so startup preserves free RAM.
+    - Leaves Whisper STT lazy-loaded by default (set MARK_PREWARM_WHISPER=1 to eager-load).
     """
+    mem = resource_monitor.assess_memory()
+    if mem.get("lightweight_mode"):
+        print(f"[Mark] Skipping startup model pre-warm to conserve RAM ({mem.get('reason')}).")
+        return
+
+    keep_alive = os.environ.get("MARK_OLLAMA_KEEP_ALIVE", "3m")
+
     def _warm_ollama():
         try:
             req = Request(
@@ -2643,37 +2952,38 @@ def _prewarm_models():
                     "messages": [{"role": "user", "content": "Ready"}],
                     "stream": False,
                     "think": False,
-                    "keep_alive": -1,
-                    "options": {"num_ctx": 4096}
+                    "keep_alive": keep_alive,
+                    "options": {"num_ctx": 2048}
                 }).encode(),
                 headers={"Content-Type": "application/json"},
                 method="POST"
             )
             with urlopen(req, timeout=30) as resp:
                 resp.read()
-            print(f"[Mark] Ollama {MODEL} pre-warmed successfully in GPU VRAM (keep_alive: permanent).")
+            print(f"[Mark] Ollama {MODEL} pre-warmed (keep_alive={keep_alive}, num_ctx=2048).")
         except Exception as exc:
             print(f"[Mark] Ollama pre-warm notice: {exc}")
 
-    def _warm_whisper():
-        try:
-            get_whisper_model()
-            print(f"[Mark] Faster-Whisper {WHISPER_MODEL_NAME} pre-warmed in VRAM.")
-        except Exception as exc:
-            print(f"[Mark] Whisper pre-warm notice: {exc}")
+    threads = [threading.Thread(target=_warm_ollama, daemon=True)]
+    if os.environ.get("MARK_PREWARM_WHISPER", "0") == "1":
+        def _warm_whisper():
+            try:
+                get_whisper_model()
+                print(f"[Mark] Faster-Whisper {WHISPER_MODEL_NAME} pre-warmed.")
+            except Exception as exc:
+                print(f"[Mark] Whisper pre-warm notice: {exc}")
+        threads.append(threading.Thread(target=_warm_whisper, daemon=True))
 
-    def _warm_kokoro():
-        try:
-            tts_engine = voice_service.tts_engine
-            tts_engine.synthesize_wav_bytes("Ready.")
-            print("[Mark] Kokoro TTS pre-warmed successfully.")
-        except Exception as exc:
-            print(f"[Mark] Kokoro pre-warm notice: {exc}")
+    if os.environ.get("MARK_PREWARM_KOKORO", "0") == "1":
+        def _warm_kokoro():
+            try:
+                voice_service.tts_engine.synthesize_wav_bytes("Ready.")
+                print("[Mark] Kokoro TTS pre-warmed successfully.")
+            except Exception as exc:
+                print(f"[Mark] Kokoro pre-warm notice: {exc}")
+        threads.append(threading.Thread(target=_warm_kokoro, daemon=True))
 
-    t1 = threading.Thread(target=_warm_ollama, daemon=True)
-    t2 = threading.Thread(target=_warm_whisper, daemon=True)
-    t3 = threading.Thread(target=_warm_kokoro, daemon=True)
-    for t in (t1, t2, t3):
+    for t in threads:
         t.start()
 
 
@@ -2720,6 +3030,15 @@ if __name__ == "__main__":
     storage.cleanup_stale_jobs()
     upload_manager.cleanup_stale(max_age_seconds=0)
 
+    # Mark 2.0: Register operator tools, recover unfinished runs, and start background scheduler
+    operator_engine.ensure_tools_registered()
+    operator_engine.resume_unfinished_runs()
+    try:
+        from backend.scheduler.worker import background_scheduler
+        background_scheduler.start()
+    except Exception as sched_exc:
+        print(f"[Mark] Scheduler startup notice: {sched_exc}")
+
     # Automatically start Hands-Free wake-word service on startup
     voice_service.start()
 
@@ -2737,6 +3056,12 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("\nShutting down Mark...")
     finally:
+        try:
+            from backend.scheduler.worker import background_scheduler
+            background_scheduler.stop()
+        except Exception:
+            pass
         voice_service.stop()
+        whisper_lifecycle_manager.shutdown()
         upload_manager.cleanup_all()
         server.server_close()

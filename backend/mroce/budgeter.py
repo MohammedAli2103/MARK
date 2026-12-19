@@ -124,35 +124,49 @@ class OutputBudgeter:
         performance_mode: str = "BALANCED",
         prompt_token_count: int = 100,
         vram_constrained: bool = False,
+        lightweight_mode: bool = False,
     ) -> TokenBudget:
         """
-        Calculates optimal token budget ensuring hard bounds and VRAM stability.
+        Calculates optimal token budget ensuring hard bounds, RAM conservation, and VRAM stability.
         """
         mode = (performance_mode or "BALANCED").upper().strip()
         if mode not in self.MODE_CONTEXT_LIMITS:
             mode = "BALANCED"
 
-        if mode == "EXPERIMENTAL" and vram_constrained:
-            logger.info("[MROCE.Budgeter] VRAM constrained: adjusting EXPERIMENTAL (32K) to QUALITY (24K)")
+        if lightweight_mode:
+            mode = "FAST"
+        elif mode == "EXPERIMENTAL" and vram_constrained:
+            logger.info("[MROCE.Budgeter] VRAM/RAM constrained: adjusting EXPERIMENTAL (32K) to QUALITY (24K)")
             mode = "QUALITY"
 
         ctx_limit = self.MODE_CONTEXT_LIMITS[mode]
 
-        # In FAST mode, scale down context for low-latency chat
-        if mode == "FAST" and task_category in (TaskCategory.SIMPLE_CHAT, TaskCategory.VOICE_CONVERSATION, TaskCategory.WEATHER):
+        # Right-size KV cache memory for everyday/voice turns (big RAM/VRAM savings on 6GB GPUs)
+        if lightweight_mode:
+            ctx_limit = 2048 if task_category in (
+                TaskCategory.SIMPLE_CHAT,
+                TaskCategory.VOICE_CONVERSATION,
+                TaskCategory.WEATHER,
+            ) else 4096
+        elif mode == "FAST" and task_category in (TaskCategory.SIMPLE_CHAT, TaskCategory.VOICE_CONVERSATION, TaskCategory.WEATHER):
+            ctx_limit = 4096
+        elif mode == "BALANCED" and task_category in (TaskCategory.SIMPLE_CHAT, TaskCategory.VOICE_CONVERSATION, TaskCategory.WEATHER):
             ctx_limit = 8192
 
-        # Special context allocations for heavy documentation and project implementation
-        if task_category == TaskCategory.LARGE_PROJECT:
-            ctx_limit = max(ctx_limit, 24576 if mode != "FAST" else 16384)
-        elif task_category in (TaskCategory.TECHNICAL_DOCUMENTATION, TaskCategory.PDF_ANALYSIS, TaskCategory.PDF_GENERATION):
-            ctx_limit = max(ctx_limit, 16384)
+        # Special context allocations for heavy documentation and project implementation (when not lightweight)
+        if not lightweight_mode:
+            if task_category == TaskCategory.LARGE_PROJECT:
+                ctx_limit = max(ctx_limit, 24576 if mode != "FAST" else 16384)
+            elif task_category in (TaskCategory.TECHNICAL_DOCUMENTATION, TaskCategory.PDF_ANALYSIS, TaskCategory.PDF_GENERATION):
+                ctx_limit = max(ctx_limit, 16384 if not vram_constrained else 12288)
+            if vram_constrained:
+                ctx_limit = min(ctx_limit, 16384 if task_category != TaskCategory.LARGE_PROJECT else 24576)
 
         profile = self.TASK_BUDGET_PROFILES.get(task_category, self.TASK_BUDGET_PROFILES[TaskCategory.SIMPLE_CHAT])
         predict_target = profile["default"]
 
         # Scale predict based on mode
-        if mode == "FAST":
+        if lightweight_mode or mode == "FAST":
             predict_target = min(predict_target, profile.get("min", predict_target))
         elif mode in ("QUALITY", "EXPERIMENTAL"):
             predict_target = max(predict_target, profile.get("max", predict_target))
@@ -162,7 +176,9 @@ class OutputBudgeter:
         final_predict = min(predict_target, max_allowed_predict)
 
         # Max continuations based on task
-        if task_category in (TaskCategory.LARGE_PROJECT, TaskCategory.TECHNICAL_DOCUMENTATION, TaskCategory.PDF_GENERATION):
+        if lightweight_mode:
+            max_cont = 1
+        elif task_category in (TaskCategory.LARGE_PROJECT, TaskCategory.TECHNICAL_DOCUMENTATION, TaskCategory.PDF_GENERATION):
             max_cont = 5
         elif task_category in (TaskCategory.CODE_GENERATION, TaskCategory.TECHNICAL_EXPLANATION, TaskCategory.PDF_ANALYSIS):
             max_cont = 4

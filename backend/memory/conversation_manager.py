@@ -11,6 +11,10 @@ import re
 import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
+import uuid
+
+from backend.persistence.database import MarkDatabase, mark_db
+from backend.memory.personal_memory import personal_memory
 
 logger = logging.getLogger("Mark.ConversationManager")
 
@@ -48,14 +52,54 @@ class ConversationHistoryManager:
     older turn summarization, instruction pinning, and overflow protection.
     """
 
-    def __init__(self, default_budget_ratio: float = 0.60):
+    def __init__(
+        self,
+        default_budget_ratio: float = 0.60,
+        db: Optional[MarkDatabase] = None,
+        session_id: str = "default",
+        persist: bool = True,
+    ):
         self._lock = threading.RLock()
+        self._db = db or mark_db
+        self._session_id = session_id
+        self._persist = persist
         self._turns: List[ConversationTurn] = []
         self._pinned_rules: List[str] = []
         self._project_decisions: List[str] = []
         self._rolling_summary: str = ""
         self._default_budget_ratio = default_budget_ratio  # Up to 60% of context allocated to history
         self._summarized_turn_count: int = 0
+        if self._persist:
+            self._load_persisted_turns()
+
+    def _load_persisted_turns(self, limit: int = 200):
+        """Restores persisted conversation turns for this session from SQLite."""
+        try:
+            with self._db.connection() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT role, content, tokens, is_pinned, metadata_json, created_at
+                    FROM conversation_turns
+                    WHERE session_id = ?
+                    ORDER BY created_at ASC
+                    LIMIT ?
+                    """,
+                    (self._session_id, int(limit)),
+                ).fetchall()
+            with self._lock:
+                self._turns = [
+                    ConversationTurn(
+                        role=r["role"],
+                        content=r["content"],
+                        timestamp=float(r["created_at"]),
+                        tokens=int(r["tokens"] or 0),
+                        is_pinned=bool(r["is_pinned"]),
+                        metadata=json.loads(r["metadata_json"] or "{}"),
+                    )
+                    for r in rows
+                ]
+        except Exception as exc:
+            logger.warning(f"[ConversationManager] Could not load persisted turns: {exc}")
 
     def clear(self):
         """Clears conversational turns while preserving pinned system rules."""
@@ -64,6 +108,12 @@ class ConversationHistoryManager:
             self._project_decisions.clear()
             self._rolling_summary = ""
             self._summarized_turn_count = 0
+            if self._persist:
+                try:
+                    with self._db.connection() as conn:
+                        conn.execute("DELETE FROM conversation_turns WHERE session_id = ?", (self._session_id,))
+                except Exception as exc:
+                    logger.warning(f"[ConversationManager] Clear DB error: {exc}")
             logger.info("[ConversationManager] Conversational memory cleared.")
 
     def pin_rule(self, rule_text: str):
@@ -72,6 +122,11 @@ class ConversationHistoryManager:
             rule = rule_text.strip()
             if rule and rule not in self._pinned_rules:
                 self._pinned_rules.append(rule)
+                if self._persist:
+                    try:
+                        personal_memory.remember(rule, category="rule", source="pinned_rule")
+                    except Exception:
+                        pass
                 logger.info(f"[ConversationManager] Pinned rule: '{rule[:60]}...'")
 
     def record_decision(self, decision: str):
@@ -83,7 +138,7 @@ class ConversationHistoryManager:
                 logger.info(f"[ConversationManager] Recorded project decision: '{dec[:60]}...'")
 
     def append_turn(self, role: str, content: str, is_pinned: bool = False, metadata: Optional[Dict[str, Any]] = None):
-        """Appends a new turn to conversational memory and extracts salient decisions."""
+        """Appends a new turn to conversational memory, persists to SQLite, and extracts salient decisions."""
         if not content:
             return
         turn = ConversationTurn(
@@ -96,6 +151,30 @@ class ConversationHistoryManager:
             self._turns.append(turn)
             # Automatic salient decision extraction
             self._extract_salient_decisions(content)
+            if self._persist:
+                try:
+                    if role == "user":
+                        personal_memory.extract_and_store_from_message(content)
+                    with self._db.connection() as conn:
+                        conn.execute(
+                            """
+                            INSERT INTO conversation_turns
+                            (turn_id, session_id, role, content, tokens, is_pinned, metadata_json, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                f"turn_{uuid.uuid4().hex[:12]}",
+                                self._session_id,
+                                turn.role,
+                                turn.content,
+                                int(turn.tokens),
+                                1 if turn.is_pinned else 0,
+                                json.dumps(turn.metadata),
+                                float(turn.timestamp),
+                            ),
+                        )
+                except Exception as exc:
+                    logger.warning(f"[ConversationManager] Persist turn error: {exc}")
 
     def _extract_salient_decisions(self, text: str):
         """Detects explicit user directives, rules, or architectural commitments."""
@@ -119,12 +198,14 @@ class ConversationHistoryManager:
             return [{"role": t.role, "content": t.content} for t in self._turns]
 
     def set_history_from_list(self, history: List[Dict[str, Any]]):
-        """Initializes or resets history from an external list of message dicts."""
+        """Initializes or resets in-memory history from an external list of message dicts."""
         with self._lock:
             self._turns.clear()
             for item in history:
                 if isinstance(item, dict) and item.get("role") and item.get("content"):
-                    self.append_turn(item["role"], str(item["content"]))
+                    content_str = str(item["content"])
+                    self._turns.append(ConversationTurn(role=item["role"], content=content_str))
+                    self._extract_salient_decisions(content_str)
 
     def _generate_rolling_summary(self, turns_to_summarize: List[ConversationTurn]) -> str:
         """
@@ -193,6 +274,14 @@ class ConversationHistoryManager:
 
             if pinned_extra:
                 sys_additions.append(f"### PROJECT ARCHITECTURE & FILE CONTEXT:\n{pinned_extra}")
+
+            if self._persist:
+                try:
+                    mem_ctx = personal_memory.format_for_prompt(query=current_user_message, max_chars=900)
+                    if mem_ctx:
+                        sys_additions.append(f"### PERSONAL MEMORY & USER CONTEXT:\n{mem_ctx}")
+                except Exception:
+                    pass
 
             augmented_system_prompt = system_prompt
             if sys_additions:

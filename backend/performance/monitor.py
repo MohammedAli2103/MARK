@@ -50,13 +50,44 @@ class PerformanceMonitor:
         self._active_records: Dict[str, RequestPerformanceRecord] = {}
         self._lock = threading.RLock()
         self._gpu_cached_name: str = "NVIDIA GeForce RTX 3050 6GB Laptop GPU"
-        self._cached_vram_used: int = 3140
-        self._cached_vram_free: int = 3004
-        self._cached_vram_total: int = 6144
+        self._cached_vram_used: Optional[int] = None
+        self._cached_vram_free: Optional[int] = None
+        self._cached_vram_total: Optional[int] = None
+        self._vram_last_sampled_at: float = 0.0
+        self._vram_ttl_sec: float = 5.0
         self._initialized = True
 
-    def sample_system(self) -> SystemResourceSnapshot:
-        """Captures a lightweight, non-blocking hardware utilization snapshot in <1ms without subprocess overhead."""
+    def _refresh_vram_if_stale(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and self._cached_vram_total is not None and (now - self._vram_last_sampled_at) < self._vram_ttl_sec:
+            return
+        self._vram_last_sampled_at = now
+        try:
+            creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            out = subprocess.check_output(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=name,memory.total,memory.used,memory.free",
+                    "--format=csv,noheader,nounits",
+                ],
+                timeout=1.5,
+                text=True,
+                creationflags=creationflags,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            if out:
+                first_line = out.splitlines()[0]
+                parts = [p.strip() for p in first_line.split(",")]
+                if len(parts) >= 4:
+                    self._gpu_cached_name = parts[0]
+                    self._cached_vram_total = int(float(parts[1]))
+                    self._cached_vram_used = int(float(parts[2]))
+                    self._cached_vram_free = int(float(parts[3]))
+        except Exception as exc:
+            logger.debug(f"nvidia-smi VRAM probe skipped/unavailable: {exc}")
+
+    def sample_system(self, refresh_vram: bool = False) -> SystemResourceSnapshot:
+        """Captures hardware utilization snapshot including TTL-cached live GPU VRAM telemetry."""
         snap = SystemResourceSnapshot()
         try:
             snap.cpu_percent = psutil.cpu_percent(interval=None)
@@ -68,6 +99,7 @@ class PerformanceMonitor:
         except Exception as e:
             logger.debug(f"psutil sampling error: {e}")
 
+        self._refresh_vram_if_stale(force=refresh_vram)
         snap.gpu_name = self._gpu_cached_name
         snap.vram_used_mb = self._cached_vram_used
         snap.vram_free_mb = self._cached_vram_free

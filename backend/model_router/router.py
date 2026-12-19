@@ -4,6 +4,7 @@ Routes all requests to qwen3.5:4b with task classification and parameter optimiz
 """
 
 import logging
+import os
 import threading
 from typing import Any, Dict, Optional
 
@@ -56,17 +57,23 @@ class ModelRouter:
 
     def _check_experimental_vram_safety(self) -> bool:
         """
-        Inspects free VRAM to verify whether 32K EXPERIMENTAL context can be safely allocated.
-        If free VRAM is below 750 MB, returns False to trigger automatic fallback to 24K QUALITY.
+        Inspects free VRAM and system RAM to verify whether large 24K/32K contexts can be safely allocated.
+        If free VRAM < 1800 MB or RAM is under pressure, returns False to avoid spilling KV cache to system RAM.
         """
         try:
             from backend.performance.monitor import performance_monitor
             snap = performance_monitor.sample_system()
-            if snap.gpu_vram_free_mb is not None and snap.gpu_vram_free_mb < 750:
+            if snap.vram_free_mb is not None and snap.vram_free_mb < 1800:
                 logger.warning(
-                    f"[ModelRouter] Low VRAM headroom ({snap.gpu_vram_free_mb} MB free). "
-                    "Auto-fallback from EXPERIMENTAL (32K) to QUALITY (24K)."
+                    f"[ModelRouter] Low VRAM headroom ({snap.vram_free_mb} MB free). "
+                    "Auto-downgrading large context to prevent RAM spillover."
                 )
+                return False
+        except Exception:
+            pass
+        try:
+            from backend.stability.runtime_manager import resource_monitor
+            if resource_monitor.is_lightweight_mode():
                 return False
         except Exception:
             pass
@@ -83,12 +90,19 @@ class ModelRouter:
     ) -> ModelRouteDecision:
         """
         Determines the optimal routing and inference configuration.
-        Pins the model to qwen3.5:4b while tailoring options, temperature,
-        and system guidance based on the classified task.
-        Safely falls back from EXPERIMENTAL (32K) to QUALITY (24K) if VRAM is constrained.
+        Applies lightweight context and bounded keep_alive when system RAM or VRAM is constrained.
         """
         mode = (explicit_mode or self.current_mode).upper()
-        if mode == "EXPERIMENTAL" and not self._check_experimental_vram_safety():
+        lightweight = False
+        try:
+            from backend.stability.runtime_manager import resource_monitor
+            lightweight = resource_monitor.is_lightweight_mode()
+        except Exception:
+            pass
+
+        if lightweight and explicit_mode is None:
+            mode = "FAST"
+        elif mode == "EXPERIMENTAL" and not self._check_experimental_vram_safety():
             mode = "QUALITY"
 
         task_type = task_classifier.classify(
@@ -104,16 +118,36 @@ class ModelRouter:
             stream=stream,
         )
 
+        # Bound keep_alive so idle Ollama instances release RAM/VRAM promptly
+        default_keep = os.environ.get("MARK_OLLAMA_KEEP_ALIVE", "3m")
+        if lightweight and explicit_mode is None:
+            decision.keep_alive = "90s"
+            decision.options["num_ctx"] = min(int(decision.options.get("num_ctx", 4096)), 4096)
+            decision.options["num_predict"] = min(
+                int(decision.options.get("num_predict", 512)),
+                int(decision.options["num_ctx"] * 0.45),
+            )
+            decision.think = False
+        else:
+            decision.keep_alive = default_keep
+
         logger.debug(
             f"[ModelRouter] Routed task '{task_type.value}' to {decision.model} "
-            f"(mode={mode}, temp={decision.options.get('temperature')})"
+            f"(mode={mode}, lightweight={lightweight}, num_ctx={decision.options.get('num_ctx')}, keep_alive={decision.keep_alive})"
         )
         return decision
 
     def prewarm(self):
-        """Pre-warms qwen3.5:4b in VRAM with 10-minute keep_alive."""
+        """Pre-warms active model with bounded keep_alive (skipped under memory pressure)."""
+        try:
+            from backend.stability.runtime_manager import resource_monitor
+            if resource_monitor.is_lightweight_mode():
+                return
+        except Exception:
+            pass
+        keep = os.environ.get("MARK_OLLAMA_KEEP_ALIVE", "3m")
         threading.Thread(
-            target=lambda: model_health.keep_warm(self._default_model, "10m"),
+            target=lambda: model_health.keep_warm(self._default_model, keep),
             daemon=True
         ).start()
 

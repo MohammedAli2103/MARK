@@ -250,6 +250,183 @@ CREATE INDEX IF NOT EXISTS idx_workflow_runs_conv ON workflow_runs(conversation_
 """
 
 
+SCHEMA_SQL_V5 = """
+CREATE TABLE IF NOT EXISTS conversation_turns (
+    turn_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL DEFAULT 'default',
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    tokens INTEGER NOT NULL DEFAULT 0,
+    is_pinned INTEGER NOT NULL DEFAULT 0,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_conv_turns_session ON conversation_turns(session_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS persistent_memories (
+    memory_id TEXT PRIMARY KEY,
+    category TEXT NOT NULL DEFAULT 'fact',
+    key_text TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL,
+    confidence REAL NOT NULL DEFAULT 1.0,
+    source TEXT NOT NULL DEFAULT 'conversation',
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memories_active ON persistent_memories(active, category, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS personal_tasks (
+    task_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    deadline_ts REAL,
+    deadline_iso TEXT NOT NULL DEFAULT '',
+    priority TEXT NOT NULL DEFAULT 'medium',
+    status TEXT NOT NULL DEFAULT 'pending',
+    progress INTEGER NOT NULL DEFAULT 0,
+    reminders_json TEXT NOT NULL DEFAULT '[]',
+    related_tasks_json TEXT NOT NULL DEFAULT '[]',
+    dependencies_json TEXT NOT NULL DEFAULT '[]',
+    completion_info TEXT NOT NULL DEFAULT '',
+    completed_at REAL,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    source TEXT NOT NULL DEFAULT 'chat',
+    metadata_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_personal_tasks_status ON personal_tasks(status, deadline_ts);
+
+CREATE TABLE IF NOT EXISTS operator_runs (
+    run_id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL DEFAULT 'default',
+    user_request TEXT NOT NULL,
+    intent TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    steps_json TEXT NOT NULL DEFAULT '[]',
+    current_step_index INTEGER NOT NULL DEFAULT 0,
+    result_summary TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_operator_runs_status ON operator_runs(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS operator_step_checkpoints (
+    checkpoint_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    step_index INTEGER NOT NULL,
+    tool_name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    state_json TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_op_checkpoints_run ON operator_step_checkpoints(run_id, step_index);
+
+CREATE TABLE IF NOT EXISTS operator_audit_log (
+    log_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL DEFAULT '',
+    tool_name TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    args_summary TEXT NOT NULL DEFAULT '{}',
+    decision TEXT NOT NULL,
+    status TEXT NOT NULL,
+    result_summary TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    verified INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_op_audit_created ON operator_audit_log(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS permission_policies (
+    scope_name TEXT PRIMARY KEY,
+    policy TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    notes TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS operator_control_state (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS operator_approvals (
+    approval_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL DEFAULT '',
+    tool_name TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    description TEXT NOT NULL,
+    args_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at REAL NOT NULL,
+    resolved_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_op_approvals_status ON operator_approvals(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS scheduled_jobs (
+    job_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    job_type TEXT NOT NULL,
+    trigger_type TEXT NOT NULL,
+    trigger_spec_json TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    requires_active_session INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'scheduled',
+    next_run_at REAL,
+    last_run_at REAL,
+    last_result_json TEXT NOT NULL DEFAULT '{}',
+    last_error TEXT NOT NULL DEFAULT '',
+    run_count INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sched_jobs_enabled ON scheduled_jobs(enabled, next_run_at);
+
+CREATE TABLE IF NOT EXISTS notifications (
+    notification_id TEXT PRIMARY KEY,
+    category TEXT NOT NULL DEFAULT 'info',
+    title TEXT NOT NULL,
+    message TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'normal',
+    read INTEGER NOT NULL DEFAULT 0,
+    dismissed INTEGER NOT NULL DEFAULT 0,
+    desktop_sent INTEGER NOT NULL DEFAULT 0,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_notifications_unread ON notifications(dismissed, read, created_at DESC);
+"""
+
+
+SCHEMA_SQL_V6 = """
+CREATE TABLE IF NOT EXISTS calendar_events (
+    event_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    start_iso TEXT NOT NULL,
+    end_iso TEXT NOT NULL DEFAULT '',
+    all_day INTEGER NOT NULL DEFAULT 0,
+    location TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT 'event',
+    reminder_minutes INTEGER NOT NULL DEFAULT 30,
+    source TEXT NOT NULL DEFAULT 'local',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_calendar_events_start ON calendar_events(start_iso);
+
+CREATE TABLE IF NOT EXISTS user_settings (
+    section TEXT PRIMARY KEY,
+    settings_json TEXT NOT NULL DEFAULT '{}',
+    updated_at REAL NOT NULL
+);
+"""
+
+
 class MarkDatabase:
     """Thread-safe SQLite database wrapper with automatic migrations."""
 
@@ -304,6 +481,20 @@ class MarkDatabase:
                 conn.execute(
                     "INSERT INTO schema_migrations (version, applied_at, description) VALUES (?, ?, ?)",
                     (4, time.time(), "Versioned plans, task execution attempts, planner reviews, and resumable workflow runs"),
+                )
+            conn.executescript(SCHEMA_SQL_V5)
+            row5 = conn.execute("SELECT version FROM schema_migrations WHERE version = 5").fetchone()
+            if not row5:
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at, description) VALUES (?, ?, ?)",
+                    (5, time.time(), "Mark 2.0 persistent conversation, personal memory, task manager, operator engine, permissions, scheduler, and notifications"),
+                )
+            conn.executescript(SCHEMA_SQL_V6)
+            row6 = conn.execute("SELECT version FROM schema_migrations WHERE version = 6").fetchone()
+            if not row6:
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at, description) VALUES (?, ?, ?)",
+                    (6, time.time(), "Local calendar events and persistent user settings"),
                 )
 
     def get_schema_version(self) -> int:
